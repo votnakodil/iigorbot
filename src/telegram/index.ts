@@ -1,5 +1,6 @@
 import type { Storage } from "../storage/index.ts";
 import { request, TelegramFailure, type TelegramTransport } from "./api.ts";
+import type { InlineAction } from "./events.ts";
 import { allowedUpdates, botIdentity, normalizeBatch } from "./normalize.ts";
 
 // Telegram retains updates for at most 24 hours and may reset IDs after 7 days.
@@ -85,13 +86,50 @@ export class TelegramGateway {
         const batch = normalizeBatch(raw, botId, ownerId, receivedAt);
         if (batch.length === 0) continue;
         // Whether the successful call omitted its offset must be determined at request time.
+        const actions: InlineAction[] = [];
         storage.commitUpdates(
           botId,
           cursor?.last_committed_offset,
           batch,
           receivedAt,
-          { epoch: cursor?.epoch ?? 0, recover },
+          { epoch: cursor?.epoch ?? 0, recover, actions },
         );
+        for (const action of actions) {
+          if (signal.aborted) break;
+          try {
+            if (action.kind === "answer") {
+              await transport.answerInlineQuery?.(
+                action.queryId,
+                action.resultId
+                  ? [
+                      {
+                        type: "article",
+                        id: action.resultId,
+                        title: "Спросить AI-ассистента",
+                        input_message_content: {
+                          message_text: "⏳ Готовлю ответ…",
+                        },
+                        reply_markup: {
+                          inline_keyboard: [
+                            [
+                              {
+                                text: "Ожидайте ответ",
+                                callback_data: action.resultId,
+                              },
+                            ],
+                          ],
+                        },
+                      },
+                    ]
+                  : [],
+                signal,
+              );
+            } else
+              await transport.answerCallbackQuery?.(action.callbackId, signal);
+          } catch {
+            log("telegram inline action failed or expired");
+          }
+        }
         log(`telegram updates committed count=${batch.length}`);
       }
     } catch (error) {

@@ -49,6 +49,8 @@ describe("loadConfig", () => {
         mergeWindowMs: 500,
         mergeMaxWaitMs: 2000,
         maxHeavyOperations: 2,
+        reactionsEnabled: true,
+        reactionProbability: 0.7,
       },
     });
   });
@@ -73,6 +75,8 @@ describe("loadConfig", () => {
       mergeWindowMs: 1000,
       mergeMaxWaitMs: 5000,
       maxHeavyOperations: 1,
+      reactionsEnabled: true,
+      reactionProbability: 0.7,
     });
   });
 

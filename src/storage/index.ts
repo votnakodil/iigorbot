@@ -2,6 +2,12 @@ import { randomUUID } from "node:crypto";
 import { closeSync, mkdirSync, openSync, rmSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { backup, Database, type SQLInputValue } from "node:sqlite";
+import { z } from "zod";
+import type {
+  BusinessConnection,
+  InlineAction,
+  ModeEvent,
+} from "../telegram/events.ts";
 import { atomic, migrate } from "./migrations.ts";
 import {
   type Conversation,
@@ -505,6 +511,328 @@ export class Storage {
     });
   }
 
+  getBusinessConnection(botId: string, connectionId: string) {
+    const row = get(
+      this.#db,
+      "SELECT * FROM business_connections WHERE bot_id=? AND connection_id=?",
+      botId,
+      connectionId,
+    );
+    if (!row) return undefined;
+    const parsed = z
+      .object({
+        owner_id: z.string(),
+        enabled: z.union([z.literal(0), z.literal(1)]),
+        rights: z.string(),
+      })
+      .parse(row);
+    return {
+      connectionId,
+      ownerId: parsed.owner_id,
+      enabled: parsed.enabled === 1,
+      rights: z
+        .record(z.string(), z.boolean())
+        .parse(JSON.parse(parsed.rights)),
+    };
+  }
+
+  #saveConnection(botId: string, c: BusinessConnection, now: number) {
+    const previous = this.getBusinessConnection(botId, c.connectionId);
+    run(
+      this.#db,
+      `INSERT INTO business_connections VALUES(?,?,?,?,?,?)
+    ON CONFLICT(bot_id,connection_id) DO UPDATE SET owner_id=excluded.owner_id,enabled=excluded.enabled,rights=excluded.rights,updated_at=excluded.updated_at`,
+      c.connectionId,
+      botId,
+      c.ownerId,
+      Number(c.enabled),
+      JSON.stringify(c.rights),
+      now,
+    );
+    if (
+      previous?.enabled &&
+      previous.rights.can_reply === true &&
+      (!c.enabled || c.rights.can_reply !== true)
+    ) {
+      for (const row of all(
+        this.#db,
+        "SELECT id FROM conversations WHERE bot_id=? AND mode='business' AND connection_id=?",
+        botId,
+        c.connectionId,
+      )) {
+        this.#incrementGeneration(z.string().parse(row.id), now);
+      }
+    }
+  }
+
+  #businessAuthorized(identity: ConversationIdentity, ownerId: string) {
+    const c = this.getBusinessConnection(
+      identity.bot_id,
+      identity.connection_id,
+    );
+    const chat = this.getConversation(identity);
+    const settings = chat && this.getSettings(chat.id);
+    return c?.ownerId === ownerId &&
+      c.enabled &&
+      c.rights.can_reply === true &&
+      settings?.allow_auto === true &&
+      !settings.owner_pause
+      ? chat
+      : undefined;
+  }
+
+  businessReplyAllowed(
+    identity: ConversationIdentity,
+    ownerId: string,
+    now: number,
+  ) {
+    if (identity.mode !== "business") return false;
+    const chat = this.#businessAuthorized(identity, ownerId);
+    if (!chat) return false;
+    const latest = get(
+      this.#db,
+      "SELECT MAX(created_at) AS at FROM messages WHERE conversation_id=? AND role='user'",
+      chat.id,
+    )?.at;
+    return (
+      typeof latest === "number" && latest <= now && now - latest < 86400000
+    );
+  }
+
+  #queueIncoming(
+    conversation: Conversation,
+    messageId: string,
+    content: string,
+    update: UpdateInput,
+    date: number,
+    now: number,
+    inline?: { messageId: string; resultId: string },
+  ) {
+    const key = JSON.stringify([conversation.id, messageId]);
+    if (
+      this.getJob(key) ||
+      get(
+        this.#db,
+        "SELECT 1 FROM messages WHERE conversation_id=? AND source_message_id=?",
+        conversation.id,
+        messageId,
+      )
+    )
+      return;
+    const message = this.addMessage({
+      conversation_id: conversation.id,
+      role: "user",
+      source_update_id: update.update_id,
+      source_message_id: messageId,
+      content,
+      created_at: date,
+      turn_id: key,
+    });
+    this.#insertJob({
+      id: key,
+      conversation_id: conversation.id,
+      generation: conversation.generation,
+      type: `${conversation.mode}_text`,
+      payload: {
+        message_id: message.id,
+        ...(inline
+          ? { inline_message_id: inline.messageId, result_id: inline.resultId }
+          : {}),
+      },
+      status: "queued",
+      attempt: 0,
+      not_before: now,
+      lease_until: null,
+      idempotency_key: key,
+      error_code: null,
+      created_at: now,
+      updated_at: now,
+    });
+  }
+
+  #modeEvent(
+    e: ModeEvent,
+    update: UpdateInput,
+    now: number,
+    actions: InlineAction[],
+  ) {
+    const botId = update.bot_id;
+    if (e.kind === "connection") {
+      if (e.connection.ownerId !== e.ownerId) return;
+      this.#saveConnection(botId, e.connection, now);
+      return;
+    }
+    if (e.kind === "business" || e.kind === "delete") {
+      if (e.identity.bot_id !== botId || e.identity.mode !== "business")
+        throw new Error("Invalid Business identity");
+      const c = this.getBusinessConnection(botId, e.identity.connection_id);
+      const chat = this.getConversation(e.identity);
+      if (!chat || c?.ownerId !== e.ownerId) return;
+      // Edits/deletes and manual intervention invalidate existing work even when auto-send is paused.
+      if (e.kind === "delete") {
+        let changed = false;
+        for (const id of e.messageIds) {
+          const inserted = run(
+            this.#db,
+            "INSERT INTO business_events VALUES(?,?, 'deleted') ON CONFLICT DO NOTHING",
+            chat.id,
+            id,
+          ).changes;
+          const removed = run(
+            this.#db,
+            "DELETE FROM messages WHERE conversation_id=? AND source_message_id=?",
+            chat.id,
+            id,
+          ).changes;
+          if (inserted && removed) changed = true;
+        }
+        if (changed) this.#incrementGeneration(chat.id, now);
+        return;
+      }
+      if (e.direction === "bot") return;
+      if (e.direction === "manual") {
+        if (
+          run(
+            this.#db,
+            "INSERT INTO business_events VALUES(?,?, 'manual') ON CONFLICT DO NOTHING",
+            chat.id,
+            e.messageId,
+          ).changes
+        )
+          this.#incrementGeneration(chat.id, now);
+        return;
+      }
+      if (
+        get(
+          this.#db,
+          "SELECT 1 FROM business_events WHERE conversation_id=? AND message_id=? AND kind='deleted'",
+          chat.id,
+          e.messageId,
+        )
+      )
+        return;
+      if (e.edited) {
+        if (
+          run(
+            this.#db,
+            "UPDATE messages SET content=? WHERE conversation_id=? AND source_message_id=? AND content<>?",
+            e.content ?? "",
+            chat.id,
+            e.messageId,
+            e.content ?? "",
+          ).changes
+        )
+          this.#incrementGeneration(chat.id, now);
+        return;
+      }
+      if (
+        !this.#businessAuthorized(e.identity, e.ownerId) ||
+        !e.content?.trim()
+      )
+        return;
+      this.#queueIncoming(chat, e.messageId, e.content, update, e.date, now);
+      return;
+    }
+    if (e.kind === "inline_query") {
+      if (!e.authorized || !e.query.trim()) {
+        actions.push({ kind: "answer", queryId: e.queryId });
+        return;
+      }
+      run(
+        this.#db,
+        "INSERT INTO inline_queries VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",
+        botId,
+        e.resultId,
+        e.ownerId,
+        e.query,
+        now + 15 * 60 * 1000,
+      );
+      actions.push({
+        kind: "answer",
+        queryId: e.queryId,
+        resultId: e.resultId,
+      });
+      return;
+    }
+    const row = get(
+      this.#db,
+      "SELECT query,owner_id FROM inline_queries WHERE bot_id=? AND result_id=? AND expires_at>?",
+      botId,
+      e.resultId,
+      now,
+    );
+    if (e.kind === "callback") {
+      // Informational button only; never creates a job or recovers missing feedback.
+      const chat =
+        e.ownerId && row?.owner_id === e.ownerId
+          ? this.getConversation({
+              bot_id: botId,
+              mode: "inline",
+              connection_id: "",
+              scope_id: e.ownerId,
+            })
+          : undefined;
+      const job = chat && this.getJob(JSON.stringify([chat.id, e.inlineId]));
+      const payload = z
+        .object({ inline_message_id: z.string(), result_id: z.string() })
+        .safeParse(job?.payload);
+      const valid =
+        payload.success &&
+        payload.data.inline_message_id === e.inlineId &&
+        payload.data.result_id === e.resultId;
+      actions.push({ kind: "callback", callbackId: e.callbackId, valid });
+      return;
+    }
+    if (!row || row.owner_id !== e.ownerId || row.query !== e.query) return;
+    const conversation = this.createConversation(
+      { bot_id: botId, mode: "inline", connection_id: "", scope_id: e.ownerId },
+      now,
+    );
+    this.#queueIncoming(conversation, e.inlineId, e.query, update, now, now, {
+      messageId: e.inlineId,
+      resultId: e.resultId,
+    });
+  }
+
+  claimOrdinaryReaction(
+    identity: ConversationIdentity,
+    messageId: string,
+    generation: number,
+  ) {
+    if (identity.mode !== "ordinary") return false;
+    return atomic(this.#db, () => {
+      const chat = this.getConversation(identity);
+      if (!chat || chat.generation !== generation) return false;
+      const settings = this.getSettings(chat.id);
+      if (settings && (!settings.allow_auto || settings.owner_pause))
+        return false;
+      const job = this.getJob(JSON.stringify([chat.id, messageId]));
+      if (
+        !job ||
+        job.generation !== generation ||
+        job.type !== "ordinary_text" ||
+        !["queued", "running", "ready"].includes(job.status)
+      )
+        return false;
+      if (
+        !get(
+          this.#db,
+          "SELECT 1 FROM messages WHERE conversation_id=? AND source_message_id=? AND role='user'",
+          chat.id,
+          messageId,
+        )
+      )
+        return false;
+      return (
+        run(
+          this.#db,
+          "INSERT INTO reaction_claims VALUES(?) ON CONFLICT DO NOTHING",
+          job.id,
+        ).changes === 1
+      );
+    });
+  }
+
   commitUpdates(
     botId: string,
     expected: string | undefined,
@@ -512,6 +840,7 @@ export class Storage {
       update: UpdateInput;
       jobs: readonly Job[];
       messages?: readonly MessageInput[];
+      effect?: ModeEvent;
       incoming?: {
         identity: ConversationIdentity;
         messageId: string;
@@ -519,9 +848,10 @@ export class Storage {
       };
     }[],
     now = Date.now(),
-    options?: { epoch: number; recover: boolean },
+    options?: { epoch: number; recover: boolean; actions?: InlineAction[] },
   ) {
-    return atomic(this.#db, () => {
+    const actions: InlineAction[] = [];
+    const cursor = atomic(this.#db, () => {
       const previous = this.getCursor(botId);
       const currentEpoch = previous?.epoch ?? 0;
       if (
@@ -540,7 +870,8 @@ export class Storage {
       const epoch = currentEpoch + Number(recovery);
       const advance: string[] = [];
       let last: bigint | undefined;
-      for (const { update, jobs, messages = [], incoming } of batch) {
+      run(this.#db, "DELETE FROM inline_queries WHERE expires_at<=?", now);
+      for (const { update, jobs, messages = [], incoming, effect } of batch) {
         if (update.bot_id !== botId) throw new Error("Mismatched update bot");
         const id = BigInt(updateInput.parse(update).update_id);
         if (last !== undefined && id < last)
@@ -553,6 +884,7 @@ export class Storage {
         }
         if (advance.at(-1) !== update.update_id) advance.push(update.update_id);
         if (!this.registerUpdate(update, epoch)) continue;
+        if (effect) this.#modeEvent(effect, update, now, actions);
         if (incoming) {
           if (
             incoming.identity.bot_id !== botId ||
@@ -563,43 +895,14 @@ export class Storage {
           )
             throw new Error("Invalid ordinary incoming update");
           const conversation = this.createConversation(incoming.identity, now);
-          if (
-            !get(
-              this.#db,
-              "SELECT 1 FROM messages WHERE conversation_id=? AND source_message_id=?",
-              conversation.id,
-              incoming.messageId,
-            )
-          ) {
-            const key = JSON.stringify([conversation.id, incoming.messageId]);
-            // Job identity is stable even if Telegram resets the update sequence.
-            if (!this.getJob(key)) {
-              const message = this.addMessage({
-                conversation_id: conversation.id,
-                role: "user",
-                source_update_id: update.update_id,
-                source_message_id: incoming.messageId,
-                content: incoming.content,
-                created_at: update.received_at,
-                turn_id: key,
-              });
-              this.#insertJob({
-                id: key,
-                conversation_id: conversation.id,
-                generation: conversation.generation,
-                type: "ordinary_text",
-                payload: { message_id: message.id },
-                status: "queued",
-                attempt: 0,
-                not_before: now,
-                lease_until: null,
-                idempotency_key: key,
-                error_code: null,
-                created_at: now,
-                updated_at: now,
-              });
-            }
-          }
+          this.#queueIncoming(
+            conversation,
+            incoming.messageId,
+            incoming.content,
+            update,
+            update.received_at,
+            now,
+          );
         }
         for (const message of messages) {
           if (
@@ -625,5 +928,7 @@ export class Storage {
         recovery,
       );
     });
+    options?.actions?.push(...actions);
+    return cursor;
   }
 }

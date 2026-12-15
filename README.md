@@ -201,7 +201,7 @@ iigorbot/
 ### 02 · Telegram & Conversation
 
 - [x] Long Polling, авторизация и дедупликация обновлений
-- [ ] Обычный бот, Business и Inline
+- [x] Обычный бот, Business и Inline
 - [ ] Команды `/start`, `/settings`, `/transcribe` и очистка памяти
 - [ ] Очередь, объединение реплик и последовательная отправка
 - [ ] Состояния диалога, typing и ручное управление

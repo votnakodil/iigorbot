@@ -127,6 +127,29 @@ SELECT bot_id,update_id,received_at,type,disposition FROM processed_updates_v1;
 DROP TABLE processed_updates_v1;
 `,
   },
+  {
+    version: 3,
+    sql: `
+CREATE TABLE inline_queries (
+  bot_id TEXT NOT NULL,
+  result_id TEXT NOT NULL,
+  owner_id TEXT NOT NULL,
+  query TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  PRIMARY KEY(bot_id,result_id)
+) STRICT;
+CREATE INDEX inline_expiry ON inline_queries(expires_at);
+CREATE TABLE business_events (
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  message_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('manual','deleted')),
+  PRIMARY KEY(conversation_id,message_id,kind)
+) STRICT;
+CREATE TABLE reaction_claims (
+  job_id TEXT PRIMARY KEY NOT NULL REFERENCES jobs(id) ON DELETE CASCADE
+) STRICT;
+`,
+  },
 ] satisfies readonly Migration[];
 
 export type Migration = { version: number; sql: string };

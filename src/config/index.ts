@@ -57,6 +57,13 @@ const environmentSchema = z
     CONVERSATION_MAX_INTERACTIONS: integer(1, 10).default(10),
     CONVERSATION_MERGE_WINDOW_MS: integer(1, 60000).default(1000),
     CONVERSATION_MERGE_MAX_WAIT_MS: integer(1, 60000).default(5000),
+    CONVERSATION_REACTIONS_ENABLED: enabled.default(true),
+    CONVERSATION_REACTION_PROBABILITY: z
+      .string()
+      .regex(/^(?:0(?:\.\d+)?|1(?:\.0+)?)$/)
+      .transform(Number)
+      .pipe(z.number().min(0).max(1))
+      .default(0.7),
     CONVERSATION_MAX_HEAVY_OPERATIONS: integer(1, 32).default(1),
   })
   .refine((env) => !env.TAVILY_ENABLED || !!env.TAVILY_API_KEY, {
@@ -104,6 +111,8 @@ const environmentSchema = z
       maxInteractions: env.CONVERSATION_MAX_INTERACTIONS,
       mergeWindowMs: env.CONVERSATION_MERGE_WINDOW_MS,
       mergeMaxWaitMs: env.CONVERSATION_MERGE_MAX_WAIT_MS,
+      reactionsEnabled: env.CONVERSATION_REACTIONS_ENABLED,
+      reactionProbability: env.CONVERSATION_REACTION_PROBABILITY,
       maxHeavyOperations: env.CONVERSATION_MAX_HEAVY_OPERATIONS,
     },
   }));
