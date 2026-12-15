@@ -1,5 +1,7 @@
+import { z } from "zod";
 import type { Storage } from "../storage/index.ts";
 import { request, TelegramFailure, type TelegramTransport } from "./api.ts";
+import { type AdminPolicy, defaultPolicy } from "./commands.ts";
 import type { InlineAction } from "./events.ts";
 import { allowedUpdates, botIdentity, normalizeBatch } from "./normalize.ts";
 
@@ -13,6 +15,7 @@ type GatewayDependencies = {
   storage: Storage;
   transport: TelegramTransport;
   ownerId: string;
+  policy?: AdminPolicy;
   now?: () => number;
   log?: (event: string) => void;
 };
@@ -31,6 +34,7 @@ export class TelegramGateway {
       storage,
       transport,
       ownerId,
+      policy = defaultPolicy,
       now = Date.now,
       log = () => {},
     } = this.dependencies;
@@ -83,7 +87,13 @@ export class TelegramGateway {
         );
         if (signal.aborted) break;
         const receivedAt = now();
-        const batch = normalizeBatch(raw, botId, ownerId, receivedAt);
+        const batch = normalizeBatch(
+          raw,
+          botId,
+          ownerId,
+          receivedAt,
+          me.data.username,
+        );
         if (batch.length === 0) continue;
         // Whether the successful call omitted its offset must be determined at request time.
         const actions: InlineAction[] = [];
@@ -92,12 +102,50 @@ export class TelegramGateway {
           cursor?.last_committed_offset,
           batch,
           receivedAt,
-          { epoch: cursor?.epoch ?? 0, recover, actions },
+          { epoch: cursor?.epoch ?? 0, recover, actions, policy },
         );
         for (const action of actions) {
           if (signal.aborted) break;
           try {
-            if (action.kind === "answer") {
+            const actionSignal = AbortSignal.any([
+              signal,
+              AbortSignal.timeout(10000),
+            ]);
+            if (action.kind === "admin_send" || action.kind === "admin_edit") {
+              if (action.ownerId !== ownerId) continue;
+              if (action.kind === "admin_send") {
+                const response = await transport.sendAdminMessage?.(
+                  ownerId,
+                  action.text,
+                  action.keyboard,
+                  actionSignal,
+                );
+                const message = z
+                  .object({
+                    message_id: z.int().positive(),
+                    chat: z.object({ id: z.int(), type: z.literal("private") }),
+                  })
+                  .safeParse(response);
+                if (
+                  action.token &&
+                  message.success &&
+                  String(message.data.chat.id) === ownerId
+                )
+                  storage.bindAdminMenu(
+                    botId,
+                    ownerId,
+                    action.token,
+                    String(message.data.message_id),
+                  );
+              } else if (action.messageId)
+                await transport.editAdminMessage?.(
+                  ownerId,
+                  Number(action.messageId),
+                  action.text,
+                  action.keyboard,
+                  actionSignal,
+                );
+            } else if (action.kind === "answer") {
               await transport.answerInlineQuery?.(
                 action.queryId,
                 action.resultId
@@ -122,10 +170,13 @@ export class TelegramGateway {
                       },
                     ]
                   : [],
-                signal,
+                actionSignal,
               );
-            } else
-              await transport.answerCallbackQuery?.(action.callbackId, signal);
+            } else if (action.kind === "callback")
+              await transport.answerCallbackQuery?.(
+                action.callbackId,
+                actionSignal,
+              );
           } catch {
             log("telegram inline action failed or expired");
           }

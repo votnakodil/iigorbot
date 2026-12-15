@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { Update } from "grammy/types";
 import { z } from "zod";
 import type { ConversationIdentity, UpdateInput } from "../storage/index.ts";
+import { type AudioInput, mediaSchema, parseCommand } from "./commands.ts";
 import type { ModeEvent } from "./events.ts";
 
 const positive = z.int().positive();
@@ -11,7 +12,12 @@ const updateId = z
   .max(Number.MAX_SAFE_INTEGER - 1);
 const envelope = z.looseObject({ update_id: updateId });
 const connection = z.string().min(1);
-const user = z.object({ id: positive, is_bot: z.boolean() });
+const user = z.object({
+  id: positive,
+  is_bot: z.boolean(),
+  first_name: z.string().optional(),
+  last_name: z.string().optional(),
+});
 const message = z.object({
   message_id: positive,
   chat: z.object({
@@ -30,11 +36,26 @@ const message = z.object({
   voice: z.unknown().optional(),
   audio: z.unknown().optional(),
   document: z.unknown().optional(),
+  reply_to_message: z.unknown().optional(),
   business_connection_id: connection.optional(),
   sender_chat: z.unknown().optional(),
   entities: z
-    .array(z.object({ type: z.string(), offset: z.int().nonnegative() }))
+    .array(
+      z.object({
+        type: z.string(),
+        offset: z.int().nonnegative(),
+        length: z.int().positive().optional(),
+      }),
+    )
     .optional(),
+});
+const replySchema = z.object({
+  message_id: positive,
+  chat: z.object({ id: positive, type: z.literal("private") }),
+  from: user,
+  voice: mediaSchema.optional(),
+  audio: mediaSchema.optional(),
+  business_connection_id: connection.optional(),
 });
 const connectionSchema = z.object({
   id: connection,
@@ -56,8 +77,16 @@ const chosen = z.object({
 const callback = z.object({
   id: connection,
   from: user,
-  data: z.string().max(64),
-  inline_message_id: connection,
+  data: z.string().optional(),
+  inline_message_id: connection.optional(),
+  message: z
+    .object({
+      message_id: positive,
+      chat: z.object({ id: z.int(), type: z.string() }),
+      from: user.optional(),
+      business_connection_id: connection.optional(),
+    })
+    .optional(),
 });
 const deleted = z.object({
   business_connection_id: connection,
@@ -106,6 +135,7 @@ export function normalizeBatch(
   botId: string,
   ownerId: string,
   now: number,
+  username = "",
 ): NormalizedUpdate[] {
   const batch = z.array(envelope).max(100).safeParse(raw);
   if (!batch.success) throw new Error("Invalid Telegram update batch");
@@ -193,11 +223,44 @@ export function normalizeBatch(
     if (type === "callback_query") {
       const p = callback.safeParse(item[type]);
       if (!p.success) return invalid;
+      const data = p.data.data ?? "";
+      const validSize =
+        Buffer.byteLength(data, "utf8") >= 1 &&
+        Buffer.byteLength(data, "utf8") <= 64;
+      if (p.data.message && !p.data.inline_message_id) {
+        const m = p.data.message;
+        const authorized =
+          isOwner(p.data.from, ownerId) &&
+          m.chat.type === "private" &&
+          String(m.chat.id) === ownerId &&
+          m.from?.is_bot === true &&
+          String(m.from.id) === botId &&
+          !m.business_connection_id;
+        return event({
+          kind: "ordinary_callback",
+          ownerId,
+          callbackId: p.data.id,
+          chatId: String(m.chat.id),
+          messageId: String(m.message_id),
+          data: validSize ? data : "",
+          authorized: authorized && validSize,
+        });
+      }
+      if (!p.data.inline_message_id || p.data.message)
+        return event({
+          kind: "ordinary_callback",
+          ownerId,
+          callbackId: p.data.id,
+          chatId: "",
+          messageId: "",
+          data: "",
+          authorized: false,
+        });
       return event({
         kind: "callback",
         ownerId: isOwner(p.data.from, ownerId) ? ownerId : "",
         callbackId: p.data.id,
-        resultId: /^[a-f0-9]{48}$/.test(p.data.data) ? p.data.data : "",
+        resultId: validSize && /^[a-f0-9]{48}$/.test(data) ? data : "",
         inlineId: p.data.inline_message_id,
       });
     }
@@ -255,10 +318,21 @@ export function normalizeBatch(
           ownerId,
           senderId: normalized.senderId,
           messageId: normalized.messageId,
-          content: media ? undefined : m.text,
+          content:
+            media || (m.text && parseCommand(m.text, username, m.entities))
+              ? undefined
+              : m.text,
           date: m.date * 1000,
           direction,
           edited: type === "edited_business_message",
+          ...(m.from.first_name
+            ? {
+                displayName: [m.from.first_name, m.from.last_name]
+                  .filter(Boolean)
+                  .join(" ")
+                  .slice(0, 100),
+              }
+            : {}),
         }),
         normalized,
       };
@@ -273,12 +347,54 @@ export function normalizeBatch(
       m.business_connection_id !== undefined
     )
       return { update: { ...update, disposition: "denied" }, jobs: [] };
-    if (media || !m.text?.trim()) return { update, jobs: [] };
+    const audioInput = (source: {
+      voice?: unknown;
+      audio?: unknown;
+      message_id: number;
+    }): AudioInput | undefined => {
+      const kind =
+        source.voice !== undefined
+          ? "voice"
+          : source.audio !== undefined
+            ? "audio"
+            : undefined;
+      if (!kind) return undefined;
+      const p = mediaSchema.safeParse(source[kind]);
+      return p.success
+        ? { ...p.data, kind, messageId: String(source.message_id) }
+        : undefined;
+    };
+    const command = m.text
+      ? parseCommand(m.text, username, m.entities)
+      : undefined;
+    if (command) {
+      const reply = replySchema.safeParse(m.reply_to_message).data;
+      const audio =
+        reply &&
+        String(reply.chat.id) === ownerId &&
+        isOwner(reply.from, ownerId) &&
+        !reply.business_connection_id
+          ? audioInput(reply)
+          : undefined;
+      return {
+        ...event({
+          kind: "command",
+          ownerId,
+          messageId: normalized.messageId,
+          command,
+          ...(audio ? { audio } : {}),
+        }),
+        update: { ...update, disposition: "command" },
+      };
+    }
     if (
-      m.text.trimStart().startsWith("/") ||
+      m.text?.trimStart().startsWith("/") &&
       m.entities?.some((e) => e.type === "bot_command" && e.offset === 0)
     )
       return { update: { ...update, disposition: "command" }, jobs: [] };
+    const audio = audioInput(m);
+    if (audio) return event({ kind: "audio", ownerId, audio });
+    if (media || !m.text?.trim()) return { update, jobs: [] };
     return {
       update: { ...update, disposition: "accepted" },
       jobs: [],

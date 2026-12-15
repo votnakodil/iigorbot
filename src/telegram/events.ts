@@ -1,4 +1,5 @@
 import type { ConversationIdentity } from "../storage/models.ts";
+import type { AdminEvent, AdminResponse } from "./commands.ts";
 
 export type BusinessConnection = {
   connectionId: string;
@@ -8,6 +9,7 @@ export type BusinessConnection = {
 };
 
 export type ModeEvent =
+  | AdminEvent
   | { kind: "connection"; connection: BusinessConnection; ownerId: string }
   | {
       kind: "business";
@@ -19,6 +21,7 @@ export type ModeEvent =
       date: number;
       direction: "incoming" | "manual" | "bot";
       edited: boolean;
+      displayName?: string;
     }
   | {
       kind: "delete";
@@ -50,5 +53,6 @@ export type ModeEvent =
     };
 
 export type InlineAction =
+  | AdminResponse
   | { kind: "answer"; queryId: string; resultId?: string }
   | { kind: "callback"; callbackId: string; valid: boolean };

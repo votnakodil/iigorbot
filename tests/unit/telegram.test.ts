@@ -127,7 +127,10 @@ test("authorization rejects callers, missing fields, groups, bot and commands wi
       { update_id: 7, inline_query: {} },
     ],
   ]).run(abort.signal);
-  expect(storage.getConversation(identity)).toBeUndefined();
+  const administrativeChat = storage.getConversation(identity);
+  expect(administrativeChat).toBeDefined();
+  if (administrativeChat)
+    expect(storage.history(administrativeChat.id)).toEqual([]);
   expect(storage.getCursor("42")?.last_committed_offset).toBe("8");
   for (let id = 1; id <= 7; id++)
     expect(storage.hasUpdate("42", String(id))).toBe(true);

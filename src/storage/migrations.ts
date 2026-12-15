@@ -150,6 +150,38 @@ CREATE TABLE reaction_claims (
 ) STRICT;
 `,
   },
+  {
+    version: 4,
+    sql: `
+ALTER TABLE conversations ADD COLUMN display_name TEXT;
+ALTER TABLE chat_settings ADD COLUMN access_inherited INTEGER NOT NULL DEFAULT 0 CHECK(access_inherited IN (0,1));
+CREATE TABLE bot_preferences (
+  bot_id TEXT NOT NULL, owner_id TEXT NOT NULL,
+  business_all INTEGER NOT NULL DEFAULT 0 CHECK(business_all IN (0,1)),
+  reactions_enabled INTEGER CHECK(reactions_enabled IN (0,1)),
+  reaction_probability REAL CHECK(reaction_probability BETWEEN 0 AND 1),
+  PRIMARY KEY(bot_id,owner_id)
+) STRICT;
+CREATE TABLE admin_menus (
+  bot_id TEXT NOT NULL, owner_id TEXT NOT NULL, token TEXT NOT NULL UNIQUE,
+  message_id TEXT, expires_at INTEGER NOT NULL,
+  actions TEXT NOT NULL CHECK(json_valid(actions) AND json_type(actions)='array'),
+  PRIMARY KEY(bot_id,owner_id)
+) STRICT;
+CREATE TABLE message_tombstones (
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  message_id TEXT NOT NULL,
+  PRIMARY KEY(conversation_id,message_id)
+) STRICT;
+CREATE TABLE inline_query_tombstones (
+  bot_id TEXT NOT NULL, result_id TEXT NOT NULL, PRIMARY KEY(bot_id,result_id)
+) STRICT;
+CREATE TABLE reaction_decisions (
+  job_id TEXT PRIMARY KEY NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  allowed INTEGER NOT NULL CHECK(allowed IN (0,1))
+) STRICT;
+`,
+  },
 ] satisfies readonly Migration[];
 
 export type Migration = { version: number; sql: string };

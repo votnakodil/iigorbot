@@ -1,6 +1,7 @@
 import { AbortController as GrammyAbortController } from "abort-controller";
 import { Api, GrammyError, HttpError } from "grammy";
 import type {
+  InlineKeyboardMarkup,
   InlineQueryResultArticle,
   ReactionTypeEmoji,
   Update,
@@ -26,6 +27,19 @@ export type ReactionDestination =
   | { mode: "inline"; inlineId: string };
 export interface ResponseTransport {
   getBusinessConnection(id: string, signal: AbortSignal): Promise<unknown>;
+  sendAdminMessage(
+    chatId: string,
+    text: string,
+    keyboard: InlineKeyboardMarkup,
+    signal: AbortSignal,
+  ): Promise<unknown>;
+  editAdminMessage(
+    chatId: string,
+    messageId: number,
+    text: string,
+    keyboard: InlineKeyboardMarkup,
+    signal: AbortSignal,
+  ): Promise<unknown>;
   sendMessage(
     destination: TextDestination,
     text: string,
@@ -78,6 +92,50 @@ export function createTelegramTransport(
     ...(fetchOverride ? { fetch: fetchOverride } : {}),
   });
   return {
+    sendAdminMessage: (chatId, text, keyboard, signal) =>
+      outbound(() =>
+        withSignal(signal, (inner) => {
+          if (
+            !/^[1-9]\d*$/.test(chatId) ||
+            !Number.isSafeInteger(Number(chatId))
+          )
+            throw new TelegramFailure("invalid administrative chat");
+          return api.sendMessage(
+            chatId,
+            text,
+            { reply_markup: keyboard },
+            inner,
+          );
+        }),
+      ),
+    editAdminMessage: async (chatId, messageId, text, keyboard, signal) => {
+      if (
+        !/^[1-9]\d*$/.test(chatId) ||
+        !Number.isSafeInteger(Number(chatId)) ||
+        !Number.isSafeInteger(messageId) ||
+        messageId <= 0
+      )
+        throw new TelegramFailure("invalid administrative destination");
+      try {
+        return await withSignal(signal, (inner) =>
+          api.editMessageText(
+            chatId,
+            messageId,
+            text,
+            { reply_markup: keyboard },
+            inner,
+          ),
+        );
+      } catch (error) {
+        if (
+          error instanceof GrammyError &&
+          error.error_code === 400 &&
+          error.description.includes("message is not modified")
+        )
+          return true;
+        throw new TelegramFailure("outbound operation failed or uncertain");
+      }
+    },
     getBusinessConnection: (id, signal) =>
       outbound(() =>
         withSignal(signal, (inner) => api.getBusinessConnection(id, inner)),

@@ -294,7 +294,7 @@ test("reaction guard checks global switch, generation, ownership, dedup and emoj
     scope_id: "100",
   };
   const t = { setMessageReaction: vi.fn(async () => true) };
-  const policy = { reactionsEnabled: true, reactionProbability: 0.7 };
+  const policy = { reactionsEnabled: true, reactionProbability: 1 };
   const apply = (
     generation: number,
     emoji: unknown,

@@ -55,6 +55,16 @@ export async function runApplication(
         storage,
         transport: transportFactory(config.telegram.botToken),
         ownerId: config.telegram.ownerUserId,
+        policy: {
+          reactionsEnabled: config.conversation.reactionsEnabled,
+          reactionProbability: config.conversation.reactionProbability,
+          maxInteractions: config.conversation.maxInteractions,
+          tools: {
+            tavily: config.tools.tavily.enabled,
+            wikipedia: config.tools.wikipedia.enabled,
+            deepl: config.tools.deepl.enabled,
+          },
+        },
         log,
       }).run(shutdown);
   } catch (error) {

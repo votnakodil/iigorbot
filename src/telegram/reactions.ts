@@ -15,11 +15,22 @@ export async function reactToOrdinaryMessage(
   if (
     signal.aborted ||
     !policy.reactionsEnabled ||
-    policy.reactionProbability <= 0 ||
+    !Number.isFinite(policy.reactionProbability) ||
+    policy.reactionProbability < 0 ||
+    policy.reactionProbability > 1 ||
     identity.mode !== "ordinary" ||
     identity.scope_id !== ownerId ||
     identity.connection_id !== "" ||
     !validReaction(emoji)
+  )
+    return false;
+  const preferences = storage.getPreferences(identity.bot_id, ownerId);
+  const probability =
+    preferences.reactionProbability ?? policy.reactionProbability;
+  if (
+    preferences.reactionsEnabled === false ||
+    probability === 0 ||
+    !storage.reactionDecision(identity, messageId, generation, probability)
   )
     return false;
   if (!storage.claimOrdinaryReaction(identity, messageId, generation))
