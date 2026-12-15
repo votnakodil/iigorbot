@@ -30,3 +30,7 @@ temp/
 AGENTS.md
 /.*/
 !/.github/
+
+secrets/
+*.secret
+*.secrets

@@ -9,8 +9,8 @@
   "packageManager": "pnpm@12.29.0",
   "scripts": {
     "build": "tsc --project tsconfig.json",
-    "start": "node dist/main.js",
-    "dev": "node src/main.ts",
+    "start": "node --env-file-if-exists=.env dist/main.js",
+    "dev": "node --env-file-if-exists=.env src/main.ts",
     "typecheck": "tsc --project tsconfig.test.json",
     "lint": "biome lint .",
     "format": "biome format --write .",
@@ -21,10 +21,13 @@
     "test:coverage": "vitest run --coverage"
   },
   "devDependencies": {
-    "@types/node": "26.6.12",
-    "typescript": "7.0.2",
     "@biomejs/biome": "2.6.11",
+    "@types/node": "26.6.12",
     "@vitest/coverage-v8": "5.1.2",
+    "typescript": "7.0.2",
     "vitest": "5.1.2"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
   }
 }

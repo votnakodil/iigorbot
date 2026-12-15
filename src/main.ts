@@ -1,3 +1,14 @@
-import { stdout } from "node:process";
+import { env, stderr, stdout } from "node:process";
+import { ConfigurationError, loadConfig } from "./config/index.ts";
 
-stdout.write("iigorbot initialized\n");
+try {
+  loadConfig(env);
+  stdout.write("iigorbot initialized\n");
+} catch (error) {
+  if (!(error instanceof ConfigurationError)) {
+    throw error;
+  }
+
+  stderr.write(`${error.message}\n`);
+  process.exitCode = 1;
+}
