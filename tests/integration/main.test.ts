@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { validEnvironment } from "../config-fixture.ts";
 
 const entry = fileURLToPath(new URL("../../src/main.ts", import.meta.url));
@@ -12,7 +12,10 @@ function run(environment: NodeJS.ProcessEnv, cwd?: string) {
   const directory = cwd ?? mkdtempSync(join(tmpdir(), "iigorbot-config-test-"));
   try {
     return spawnSync(process.execPath, ["--env-file-if-exists=.env", entry], {
-      env: environment,
+      env: {
+        ...environment,
+        NODE_V8_COVERAGE: process.env.NODE_V8_COVERAGE,
+      },
       cwd: directory,
       encoding: "utf8",
     });
@@ -32,11 +35,17 @@ test("initializes with synthetic configuration", () => {
 });
 
 test("exits nonzero on missing configuration", () => {
-  const result = run({});
-  expect(result.status).toBe(1);
-  expect(result.stdout).toBe("");
-  expect(result.stderr).toContain("TELEGRAM_BOT_TOKEN");
-  expect(result.stderr).toContain("TELEGRAM_OWNER_USER_ID");
+  vi.stubEnv("TELEGRAM_BOT_TOKEN", validEnvironment.TELEGRAM_BOT_TOKEN);
+  try {
+    const result = run({});
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("TELEGRAM_BOT_TOKEN");
+    expect(result.stderr).toContain("TELEGRAM_OWNER_USER_ID");
+    expect(result.stderr).not.toContain(validEnvironment.TELEGRAM_BOT_TOKEN);
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 test("exits nonzero without exposing invalid secret inputs", () => {

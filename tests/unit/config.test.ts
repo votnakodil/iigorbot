@@ -76,6 +76,14 @@ describe("loadConfig", () => {
     });
   });
 
+  test.each([1, 32])("accepts a heavy operation limit of %i", (limit) => {
+    const config = loadConfig({
+      ...validEnvironment,
+      CONVERSATION_MAX_HEAVY_OPERATIONS: String(limit),
+    });
+    expect(config.conversation.maxHeavyOperations).toBe(limit);
+  });
+
   test.each([
     "TELEGRAM_BOT_TOKEN",
     "TELEGRAM_OWNER_USER_ID",
