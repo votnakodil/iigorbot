@@ -11,10 +11,20 @@
     "build": "tsc --project tsconfig.json",
     "start": "node dist/main.js",
     "dev": "node src/main.ts",
-    "typecheck": "tsc --project tsconfig.json --noEmit"
+    "typecheck": "tsc --project tsconfig.test.json",
+    "lint": "biome lint .",
+    "format": "biome format --write .",
+    "format:check": "biome format .",
+    "check": "biome check .",
+    "test": "vitest run",
+    "test:watch": "vitest watch",
+    "test:coverage": "vitest run --coverage"
   },
   "devDependencies": {
     "@types/node": "26.6.12",
-    "typescript": "7.0.2"
+    "typescript": "7.0.2",
+    "@biomejs/biome": "2.6.11",
+    "@vitest/coverage-v8": "5.1.2",
+    "vitest": "5.1.2"
   }
 }

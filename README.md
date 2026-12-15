@@ -194,7 +194,7 @@ iigorbot/
 ### 01 · Foundation
 
 - [x] Инициализация TypeScript-проекта и Git
-- [ ] Конфигурация pnpm, Biome и Vitest
+- [x] Конфигурация pnpm, Biome и Vitest
 - [ ] Настройки приложения и управление секретами
 - [ ] SQLite, миграции и постоянное хранилище
 
