@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -65,6 +65,53 @@ test("process environment overrides an optional local env file", () => {
     const result = run({ ...validEnvironment, NODE_ENV: undefined }, cwd);
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("NODE_ENV");
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("configuration failure does not create database or parent directory", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "iigorbot-main-"));
+  try {
+    const result = run({ SQLITE_PATH: join(cwd, "data", "test.sqlite") }, cwd);
+    expect(result.status).toBe(1);
+    expect(existsSync(join(cwd, "data"))).toBe(false);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("initializes and reopens a temporary SQLite file", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "iigorbot-main-"));
+  try {
+    const environment = {
+      ...validEnvironment,
+      SQLITE_PATH: join(cwd, "data", "test.sqlite"),
+    };
+    expect(run(environment, cwd).status).toBe(0);
+    expect(existsSync(environment.SQLITE_PATH)).toBe(true);
+    expect(run(environment, cwd).status).toBe(0);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("storage failure produces a safe error without exposing path or secrets", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "iigorbot-main-"));
+  try {
+    const blocked = join(cwd, "synthetic-private-path");
+    writeFileSync(blocked, "not a directory");
+    const result = run(
+      { ...validEnvironment, SQLITE_PATH: join(blocked, "test.sqlite") },
+      cwd,
+    );
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain(
+      "Unable to initialize or close SQLite storage",
+    );
+    expect(result.stderr).not.toContain(blocked);
+    expect(result.stderr).not.toContain(validEnvironment.TELEGRAM_BOT_TOKEN);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

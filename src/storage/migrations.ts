@@ -1,0 +1,158 @@
+import type { Database } from "node:sqlite";
+
+export const migrations = [
+  {
+    version: 1,
+    sql: `
+CREATE TABLE conversations (
+  id TEXT PRIMARY KEY NOT NULL,
+  bot_id TEXT NOT NULL CHECK(length(bot_id)>0),
+  mode TEXT NOT NULL CHECK(mode IN ('ordinary','business','inline')),
+  connection_id TEXT NOT NULL DEFAULT '',
+  scope_id TEXT NOT NULL CHECK(length(scope_id)>0),
+  state TEXT NOT NULL DEFAULT 'idle' CHECK(state IN ('idle','active','winding_down','closed')),
+  generation INTEGER NOT NULL DEFAULT 0 CHECK(generation>=0),
+  manual_until INTEGER CHECK(manual_until>=0),
+  updated_at INTEGER NOT NULL CHECK(updated_at>=0),
+  CHECK((mode='business' AND length(connection_id)>0) OR (mode<>'business' AND connection_id='')),
+  UNIQUE(bot_id,mode,connection_id,scope_id)
+) STRICT;
+CREATE TABLE messages (
+  id INTEGER PRIMARY KEY,
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  role TEXT NOT NULL CHECK(role IN ('user','assistant','system','tool')),
+  source_update_id TEXT,
+  source_message_id TEXT,
+  content TEXT NOT NULL,
+  created_at INTEGER NOT NULL CHECK(created_at>=0),
+  turn_id TEXT NOT NULL CHECK(length(turn_id)>0),
+  UNIQUE(conversation_id,source_message_id)
+) STRICT;
+CREATE UNIQUE INDEX messages_source_update ON messages(conversation_id,source_update_id)
+  WHERE source_message_id IS NULL AND source_update_id IS NOT NULL AND role='user';
+CREATE INDEX messages_history ON messages(conversation_id,created_at,id);
+CREATE INDEX messages_turns ON messages(conversation_id,turn_id,id);
+CREATE TABLE processed_updates (
+  bot_id TEXT NOT NULL,
+  update_id TEXT NOT NULL,
+  received_at INTEGER NOT NULL CHECK(received_at>=0),
+  type TEXT NOT NULL,
+  disposition TEXT NOT NULL,
+  PRIMARY KEY(bot_id,update_id)
+) STRICT;
+CREATE TABLE polling_cursor (
+  bot_id TEXT PRIMARY KEY NOT NULL,
+  last_committed_offset TEXT NOT NULL,
+  updated_at INTEGER NOT NULL CHECK(updated_at>=0)
+) STRICT;
+CREATE TABLE jobs (
+  id TEXT PRIMARY KEY NOT NULL,
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  generation INTEGER NOT NULL CHECK(generation>=0),
+  type TEXT NOT NULL,
+  payload TEXT NOT NULL CHECK(json_valid(payload)),
+  status TEXT NOT NULL CHECK(status IN ('queued','running','ready','sending','sent','uncertain','cancelled','dead')),
+  attempt INTEGER NOT NULL DEFAULT 0 CHECK(attempt>=0),
+  not_before INTEGER NOT NULL CHECK(not_before>=0),
+  lease_until INTEGER CHECK(lease_until>=0),
+  idempotency_key TEXT NOT NULL CHECK(length(idempotency_key)>0),
+  error_code TEXT,
+  created_at INTEGER NOT NULL CHECK(created_at>=0),
+  updated_at INTEGER NOT NULL CHECK(updated_at>=0),
+  UNIQUE(conversation_id,idempotency_key),
+  UNIQUE(conversation_id,id)
+) STRICT;
+CREATE INDEX jobs_available ON jobs(status,not_before,created_at,id);
+CREATE INDEX jobs_lease ON jobs(status,lease_until);
+CREATE TABLE outbox (
+  id TEXT PRIMARY KEY NOT NULL,
+  job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  part INTEGER NOT NULL CHECK(part>=0),
+  destination TEXT NOT NULL CHECK(json_valid(destination)),
+  content TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('pending','sending','sent','cancelled','uncertain')),
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts>=0),
+  telegram_message_id TEXT,
+  sent_at INTEGER CHECK(sent_at>=0),
+  generation INTEGER NOT NULL CHECK(generation>=0),
+  UNIQUE(job_id,part),
+  CHECK(state<>'sent' OR sent_at IS NOT NULL)
+) STRICT;
+CREATE TABLE pending_commands (
+  conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  sender_id TEXT NOT NULL,
+  command TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('pending','claimed','cancelled','expired')),
+  expires_at INTEGER NOT NULL CHECK(expires_at>=0),
+  claimed_job TEXT,
+  PRIMARY KEY(conversation_id,sender_id),
+  FOREIGN KEY(conversation_id,claimed_job) REFERENCES jobs(conversation_id,id) ON DELETE NO ACTION,
+  CHECK(status<>'claimed' OR claimed_job IS NOT NULL)
+) STRICT;
+CREATE TABLE business_connections (
+  connection_id TEXT NOT NULL CHECK(length(connection_id)>0),
+  bot_id TEXT NOT NULL,
+  owner_id TEXT NOT NULL,
+  enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+  rights TEXT NOT NULL CHECK(json_valid(rights) AND json_type(rights)='object'),
+  updated_at INTEGER NOT NULL CHECK(updated_at>=0),
+  PRIMARY KEY(bot_id,connection_id)
+) STRICT;
+CREATE TABLE chat_settings (
+  conversation_id TEXT PRIMARY KEY NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+  allow_auto INTEGER NOT NULL CHECK(allow_auto IN (0,1)),
+  tool_policy TEXT NOT NULL CHECK(json_valid(tool_policy) AND json_type(tool_policy)='object'),
+  owner_pause INTEGER NOT NULL CHECK(owner_pause IN (0,1)),
+  style TEXT NOT NULL CHECK(json_valid(style)),
+  retention TEXT NOT NULL CHECK(json_valid(retention))
+) STRICT;
+`,
+  },
+] satisfies readonly Migration[];
+
+export type Migration = { version: number; sql: string };
+
+export function atomic<T>(db: Database, action: () => T): T {
+  if (db.isTransaction) throw new Error("Nested storage transaction");
+  if (action.constructor.name === "AsyncFunction")
+    throw new Error("Async storage transaction");
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = action();
+    if (
+      result !== null &&
+      (typeof result === "object" || typeof result === "function") &&
+      "then" in result &&
+      typeof result.then === "function"
+    ) {
+      throw new Error("Async storage transaction");
+    }
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    if (db.isTransaction) db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+export function migrate(
+  db: Database,
+  steps: readonly Migration[] = migrations,
+) {
+  for (const [index, step] of steps.entries()) {
+    if (step.version !== index + 1)
+      throw new Error("Invalid migration sequence");
+  }
+  atomic(db, () => {
+    using query = db.prepare("PRAGMA user_version");
+    const version = query.get()?.user_version;
+    if (typeof version !== "number" || version < 0 || version > steps.length) {
+      throw new Error("Unsupported database schema version");
+    }
+    for (const step of steps.slice(version)) {
+      db.exec(step.sql);
+      // Only trusted, sequential migration versions are interpolated.
+      db.exec(`PRAGMA user_version = ${step.version}`);
+    }
+  });
+}
