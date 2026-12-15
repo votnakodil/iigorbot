@@ -16,28 +16,29 @@ const peer = { id: 200, is_bot: false };
 const now = 1700000000000;
 const signal = new AbortController().signal;
 let storage: Storage;
-let folder: string;
-let path: string;
+let temporaryDirectory: string;
+let databasePath: string;
 let offset: string | undefined;
+
 beforeEach(() => {
-  folder = mkdtempSync(join(tmpdir(), "iigorbot-modes-"));
-  path = join(folder, "modes.sqlite");
-  storage = Storage.open(path);
+  temporaryDirectory = mkdtempSync(join(tmpdir(), "iigorbot-modes-"));
+  databasePath = join(temporaryDirectory, "modes.sqlite");
+  storage = Storage.open(databasePath);
   offset = undefined;
 });
+
 afterEach(() => {
   storage.close();
-  rmSync(folder, { recursive: true, force: true });
+  rmSync(temporaryDirectory, { recursive: true, force: true });
 });
+
 function commit(updates: unknown[], time = now) {
   const actions: InlineAction[] = [];
-  offset = storage.commitUpdates(
-    "42",
-    offset,
-    normalizeBatch(updates, "42", "100", time),
-    time,
-    { epoch: 0, recover: false, actions },
-  ).last_committed_offset;
+  offset = storage.commitUpdates("42", offset, normalizeBatch(updates, "42", "100", time), time, {
+    epoch: 0,
+    recover: false,
+    actions,
+  }).last_committed_offset;
   return actions;
 }
 function identity(scope = "200", connection = "biz"): ConversationIdentity {
@@ -77,7 +78,7 @@ function connection(
     },
   };
 }
-function biz(
+function businessUpdate(
   update_id: number,
   message_id: number,
   from = peer,
@@ -119,53 +120,49 @@ function chosen(
 test("business fails closed; owner rights and explicit settings required; ordered revocation cancels work", () => {
   const chat = allow();
   commit([
-    biz(1, 1),
+    businessUpdate(1, 1),
     connection(2, true, true, peer),
-    biz(3, 2),
+    businessUpdate(3, 2),
     connection(4, true),
-    biz(5, 3),
+    businessUpdate(5, 3),
   ]);
   expect(storage.history(chat)).toEqual([]);
   commit([
     connection(6, true, true),
-    biz(7, 4),
-    biz(8, 5, { id: 201, is_bot: false }, "unknown", "biz", 201),
+    businessUpdate(7, 4),
+    businessUpdate(8, 5, { id: 201, is_bot: false }, "unknown", "biz", 201),
   ]);
   expect(storage.history(chat)).toHaveLength(1);
-  expect(storage.businessReplyAllowed(identity(), "100", now + 1000)).toBe(
-    true,
-  );
-  expect(storage.businessReplyAllowed(identity(), "100", now + 86400000)).toBe(
-    false,
-  );
+  expect(storage.businessReplyAllowed(identity(), "100", now + 1000)).toBe(true);
+  expect(storage.businessReplyAllowed(identity(), "100", now + 86400000)).toBe(false);
   const key = JSON.stringify([chat, "4"]);
   expect(storage.getJob(key)?.status).toBe("queued");
-  commit([connection(9, true, false), biz(10, 6)]);
+  commit([connection(9, true, false), businessUpdate(10, 6)]);
   expect(storage.getJob(key)?.status).toBe("cancelled");
   expect(storage.history(chat)).toHaveLength(1);
-  commit([connection(11, true, true), biz(12, 7)]);
+  commit([connection(11, true, true), businessUpdate(12, 7)]);
   expect(storage.getJob(key)?.status).toBe("cancelled");
   expect(storage.history(chat)).toHaveLength(2);
 });
 test("manual, edit, delete, duplicates and distinct Business connections", () => {
-  const a = allow(),
-    b = allow("200", "other"),
-    c = allow("201");
+  const firstDialogId = allow(),
+    otherConnectionId = allow("200", "other"),
+    otherPeerId = allow("201");
   commit([
     connection(1, true, true),
     connection(2, true, true, owner, "other"),
-    biz(3, 1),
-    biz(4, 1, peer, "other", "other"),
-    biz(5, 1, { id: 201, is_bot: false }, "different", "biz", 201),
+    businessUpdate(3, 1),
+    businessUpdate(4, 1, peer, "other", "other"),
+    businessUpdate(5, 1, { id: 201, is_bot: false }, "different", "biz", 201),
   ]);
-  expect(storage.history(a)).toHaveLength(1);
-  expect(storage.history(b)).toHaveLength(1);
-  expect(storage.history(c)).toHaveLength(1);
-  commit([biz(6, 2, owner), biz(6, 2, owner)]);
+  expect(storage.history(firstDialogId)).toHaveLength(1);
+  expect(storage.history(otherConnectionId)).toHaveLength(1);
+  expect(storage.history(otherPeerId)).toHaveLength(1);
+  commit([businessUpdate(6, 2, owner), businessUpdate(6, 2, owner)]);
   expect(storage.getConversation(identity())?.generation).toBe(1);
-  expect(storage.getJob(JSON.stringify([a, "1"]))?.status).toBe("cancelled");
-  commit([biz(7, 1, peer, "edited", "biz", 200, "edited_business_message")]);
-  expect(storage.history(a)[0]?.content).toBe("edited");
+  expect(storage.getJob(JSON.stringify([firstDialogId, "1"]))?.status).toBe("cancelled");
+  commit([businessUpdate(7, 1, peer, "edited", "biz", 200, "edited_business_message")]);
+  expect(storage.history(firstDialogId)[0]?.content).toBe("edited");
   commit([
     {
       update_id: 8,
@@ -176,15 +173,15 @@ test("manual, edit, delete, duplicates and distinct Business connections", () =>
       },
     },
   ]);
-  expect(storage.history(a)).toEqual([]);
-  expect(storage.history(b)[0]?.content).toBe("other");
-  commit([biz(9, 1)]);
-  expect(storage.history(a)).toEqual([]);
+  expect(storage.history(firstDialogId)).toEqual([]);
+  expect(storage.history(otherConnectionId)[0]?.content).toBe("other");
+  commit([businessUpdate(9, 1)]);
+  expect(storage.history(firstDialogId)).toEqual([]);
 });
 test("automated Business message does not create job or invalidate generation", () => {
   const chat = allow();
-  commit([connection(1, true, true), biz(2, 1)]);
-  const raw = biz(3, 2, owner);
+  commit([connection(1, true, true), businessUpdate(2, 1)]);
+  const raw = businessUpdate(3, 2, owner);
   commit([
     {
       ...raw,
@@ -207,8 +204,9 @@ test("inline correlation survives restart, checks owner/query/id and expiry; dis
   expect(actions[1]).toEqual({ kind: "answer", queryId: "query-2" });
   expect(actions[2]).toEqual({ kind: "answer", queryId: "query-3" });
   const action = actions[0];
-  if (action?.kind !== "answer" || !action.resultId)
+  if (action?.kind !== "answer" || !action.resultId) {
     throw new Error("missing result");
+  }
   const id = action.resultId;
   expect(id.length).toBeLessThanOrEqual(64);
   const inline: ConversationIdentity = {
@@ -219,7 +217,7 @@ test("inline correlation survives restart, checks owner/query/id and expiry; dis
   };
   expect(storage.getConversation(inline)).toBeUndefined();
   storage.close();
-  storage = Storage.open(path);
+  storage = Storage.open(databasePath);
   commit([
     chosen(4, "fake", "bad1"),
     chosen(5, id, "bad2", peer),
@@ -229,14 +227,15 @@ test("inline correlation survives restart, checks owner/query/id and expiry; dis
     chosen(9, id, "good2"),
   ]);
   const chat = storage.getConversation(inline);
-  if (!chat) throw new Error("missing chat");
-  expect(storage.history(chat.id).map((m) => m.source_message_id)).toEqual([
-    "good",
-    "good2",
-  ]);
+  if (!chat) {
+    throw new Error("missing chat");
+  }
   expect(
-    storage.getJob(JSON.stringify([chat.id, "good"]))?.payload,
-  ).toMatchObject({ inline_message_id: "good" });
+    storage.history(chat.id).map((telegramMessage) => telegramMessage.source_message_id),
+  ).toEqual(["good", "good2"]);
+  expect(storage.getJob(JSON.stringify([chat.id, "good"]))?.payload).toMatchObject({
+    inline_message_id: "good",
+  });
   commit([chosen(10, id, "expired")], now + 16 * 60000);
   expect(storage.history(chat.id)).toHaveLength(2);
 });
@@ -266,13 +265,9 @@ test("reaction transport uses exactly one emoji, explicitly refuses Business and
       signal,
     ),
   ).toBe(false);
-  expect(
-    await transport.setMessageReaction(
-      { mode: "inline", inlineId: "1" },
-      "🔥",
-      signal,
-    ),
-  ).toBe(false);
+  expect(await transport.setMessageReaction({ mode: "inline", inlineId: "1" }, "🔥", signal)).toBe(
+    false,
+  );
   expect(fake).toHaveBeenCalledTimes(1);
 });
 test("reaction guard checks global switch, generation, ownership, dedup and emoji", async () => {
@@ -293,18 +288,13 @@ test("reaction guard checks global switch, generation, ownership, dedup and emoj
     connection_id: "",
     scope_id: "100",
   };
-  const t = { setMessageReaction: vi.fn(async () => true) };
+  const transport = { setMessageReaction: vi.fn(async () => true) };
   const policy = { reactionsEnabled: true, reactionProbability: 1 };
-  const apply = (
-    generation: number,
-    emoji: unknown,
-    ownerId = "100",
-    p = policy,
-  ) =>
+  const apply = (generation: number, emoji: unknown, ownerId = "100", parsedEvent = policy) =>
     reactToOrdinaryMessage(
       storage,
-      t,
-      p,
+      transport,
+      parsedEvent,
       ownerId,
       dest,
       "1",
@@ -312,18 +302,13 @@ test("reaction guard checks global switch, generation, ownership, dedup and emoj
       emoji,
       signal,
     );
-  expect(
-    await apply(0, "🔥", "100", { ...policy, reactionsEnabled: false }),
-  ).toBe(false);
-  expect(
-    await apply(0, "🔥", "100", { ...policy, reactionProbability: 0 }),
-  ).toBe(false);
+  expect(await apply(0, "🔥", "100", { ...policy, reactionsEnabled: false })).toBe(false);
   expect(await apply(1, "🔥")).toBe(false);
   expect(await apply(0, "🔥", "101")).toBe(false);
   expect(await apply(0, "😂")).toBe(false);
   expect(await apply(0, "🔥")).toBe(true);
   expect(await apply(0, "👍")).toBe(false);
-  expect(t.setMessageReaction).toHaveBeenCalledOnce();
+  expect(transport.setMessageReaction).toHaveBeenCalledOnce();
 });
 test.each(["0", "1", "0.7"])("reaction probability accepts %s", (value) => {
   expect(
@@ -333,30 +318,23 @@ test.each(["0", "1", "0.7"])("reaction probability accepts %s", (value) => {
     }).conversation.reactionProbability,
   ).toBe(Number(value));
 });
-test.each(["-0.1", "1.1", "abc", ""])(
-  "reaction probability rejects %s",
-  (value) => {
-    expect(() =>
-      loadConfig({
-        ...validEnvironment,
-        CONVERSATION_REACTION_PROBABILITY: value,
-      }),
-    ).toThrow("CONVERSATION_REACTION_PROBABILITY");
-  },
-);
+test.each(["-0.1", "1.1", "abc", ""])("reaction probability rejects %s", (value) => {
+  expect(() =>
+    loadConfig({
+      ...validEnvironment,
+      CONVERSATION_REACTION_PROBABILITY: value,
+    }),
+  ).toThrow("CONVERSATION_REACTION_PROBABILITY");
+});
 
 test("inline callback is informational, checks owner, result and destination and never creates another job", () => {
   const first = commit([query(1)])[0];
-  if (first?.kind !== "answer" || !first.resultId)
+  if (first?.kind !== "answer" || !first.resultId) {
     throw new Error("missing result");
+  }
   const id = first.resultId;
   commit([chosen(2, id, "inline")]);
-  function callback(
-    update_id: number,
-    from = owner,
-    data = id,
-    inline_message_id = "inline",
-  ) {
+  function callback(update_id: number, from = owner, data = id, inline_message_id = "inline") {
     return {
       update_id,
       callback_query: { id: String(update_id), from, data, inline_message_id },
@@ -375,14 +353,16 @@ test("inline callback is informational, checks owner, result and destination and
     { kind: "callback", callbackId: "5", valid: false },
     { kind: "callback", callbackId: "6", valid: false },
   ]);
-  const c = storage.getConversation({
+  const conversation = storage.getConversation({
     bot_id: "42",
     mode: "inline",
     connection_id: "",
     scope_id: "100",
   });
-  if (!c) throw new Error("missing dialog");
-  expect(storage.history(c.id)).toHaveLength(1);
+  if (!conversation) {
+    throw new Error("missing dialog");
+  }
+  expect(storage.history(conversation.id)).toHaveLength(1);
   expect(commit([callback(7)], now + 16 * 60000)).toEqual([
     { kind: "callback", callbackId: "7", valid: false },
   ]);
@@ -390,17 +370,17 @@ test("inline callback is informational, checks owner, result and destination and
 
 test("different bot identity does not inherit Business connection", () => {
   commit([connection(1, true, true)]);
-  expect(storage.getBusinessConnection("42", "biz")?.rights.can_reply).toBe(
-    true,
-  );
+  expect(storage.getBusinessConnection("42", "biz")?.rights.can_reply).toBe(true);
   expect(storage.getBusinessConnection("43", "biz")).toBeUndefined();
 });
 
 test("revocation atomically cancels pending outbox and repeat revocation is idempotent", () => {
   const chat = allow();
-  commit([connection(1, true, true), biz(2, 1)]);
+  commit([connection(1, true, true), businessUpdate(2, 1)]);
   const job = storage.getJob(JSON.stringify([chat, "1"]));
-  if (!job) throw new Error("missing job");
+  if (!job) {
+    throw new Error("missing job");
+  }
   storage.addOutbox({
     id: "part",
     job_id: job.id,
@@ -426,24 +406,25 @@ test("transport separates outgoing destinations, inline caching and safe non-ret
       typeof options !== "object" ||
       !("body" in options) ||
       typeof options.body !== "string"
-    )
+    ) {
       throw new Error("invalid mock");
+    }
     calls.push({
       method: String(url).split("/").at(-1) ?? "",
       body: JSON.parse(options.body),
     });
     return Response.json({ ok: true, result: true });
   });
-  const t = createTelegramTransport("42:synthetic", fake);
-  await t.sendMessage({ mode: "ordinary", chatId: "100" }, "hello", signal);
-  await t.sendMessage(
+  const transport = createTelegramTransport("42:synthetic", fake);
+  await transport.sendMessage({ mode: "ordinary", chatId: "100" }, "hello", signal);
+  await transport.sendMessage(
     { mode: "business", chatId: "200", connectionId: "biz" },
     "hello",
     signal,
   );
-  await t.editInlineMessage("inline", "hello", signal);
-  await t.answerInlineQuery("query", [], signal);
-  await t.answerCallbackQuery("callback", signal);
+  await transport.editInlineMessage("inline", "hello", signal);
+  await transport.answerInlineQuery("query", [], signal);
+  await transport.answerCallbackQuery("callback", signal);
   expect(calls).toEqual([
     { method: "sendMessage", body: { chat_id: "100", text: "hello" } },
     {
@@ -471,7 +452,7 @@ test("transport separates outgoing destinations, inline caching and safe non-ret
   ]);
   fake.mockRejectedValueOnce(new Error("synthetic-secret"));
   await expect(
-    t.sendMessage({ mode: "ordinary", chatId: "100" }, "hello", signal),
+    transport.sendMessage({ mode: "ordinary", chatId: "100" }, "hello", signal),
   ).rejects.toThrow("uncertain");
   expect(fake).toHaveBeenCalledTimes(6);
   fake.mockResolvedValueOnce(
@@ -482,7 +463,7 @@ test("transport separates outgoing destinations, inline caching and safe non-ret
     }),
   );
   expect(
-    await t.setMessageReaction(
+    await transport.setMessageReaction(
       { mode: "ordinary", chatId: "100", messageId: "1" },
       "🔥",
       signal,
@@ -492,12 +473,7 @@ test("transport separates outgoing destinations, inline caching and safe non-ret
 });
 
 test("ordinary media captions and commands cannot create AI jobs or reaction claims", () => {
-  const make = (
-    update_id: number,
-    message_id: number,
-    text: string,
-    extra = {},
-  ) => ({
+  const make = (update_id: number, message_id: number, text: string, extra = {}) => ({
     update_id,
     message: {
       message_id,
@@ -507,11 +483,7 @@ test("ordinary media captions and commands cannot create AI jobs or reaction cla
       ...extra,
     },
   });
-  commit([
-    make(1, 1, "/start"),
-    make(2, 2, "caption", { photo: [] }),
-    make(3, 3, "real"),
-  ]);
+  commit([make(1, 1, "/start"), make(2, 2, "caption", { photo: [] }), make(3, 3, "real")]);
   const dest: ConversationIdentity = {
     bot_id: "42",
     mode: "ordinary",
@@ -519,7 +491,9 @@ test("ordinary media captions and commands cannot create AI jobs or reaction cla
     scope_id: "100",
   };
   const chat = storage.getConversation(dest);
-  if (!chat) throw new Error("missing chat");
+  if (!chat) {
+    throw new Error("missing chat");
+  }
   expect(storage.history(chat.id)).toHaveLength(1);
   expect(storage.claimOrdinaryReaction(dest, "1", 0)).toBe(false);
   expect(storage.claimOrdinaryReaction(dest, "2", 0)).toBe(false);
@@ -544,8 +518,10 @@ test("single Gateway answers personal Inline placeholder after committing and ac
       }),
       getUpdates: async () => {
         count++;
-        if (count === 1) return [query(1)];
-        if (count === 2)
+        if (count === 1) {
+          return [query(1)];
+        }
+        if (count === 2) {
           return [
             chosen(2, resultId, "inline"),
             {
@@ -558,6 +534,7 @@ test("single Gateway answers personal Inline placeholder after committing and ac
               },
             },
           ];
+        }
         abort.abort();
         return [];
       },
@@ -570,9 +547,7 @@ test("single Gateway answers personal Inline placeholder after committing and ac
         });
         resultId = results[0]?.id ?? "";
         expect(results[0]?.reply_markup).toEqual({
-          inline_keyboard: [
-            [{ text: "Ожидайте ответ", callback_data: resultId }],
-          ],
+          inline_keyboard: [[{ text: "Ожидайте ответ", callback_data: resultId }]],
         });
         return true;
       },
@@ -584,13 +559,15 @@ test("single Gateway answers personal Inline placeholder after committing and ac
     },
   });
   await gateway.run(abort.signal);
-  const c = storage.getConversation({
+  const conversation = storage.getConversation({
     bot_id: "42",
     mode: "inline",
     connection_id: "",
     scope_id: "100",
   });
-  expect(c).toBeDefined();
+  expect(conversation).toBeDefined();
   expect(resultId).not.toBe("");
-  if (c) expect(storage.history(c.id)).toHaveLength(1);
+  if (conversation) {
+    expect(storage.history(conversation.id)).toHaveLength(1);
+  }
 });

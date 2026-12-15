@@ -9,19 +9,19 @@ import { validEnvironment } from "../config-fixture.ts";
 const entry = fileURLToPath(new URL("../../src/main.ts", import.meta.url));
 
 function run(environment: NodeJS.ProcessEnv, cwd?: string) {
-  const directory = cwd ?? mkdtempSync(join(tmpdir(), "iigorbot-config-test-"));
+  const temporaryDirectory = cwd ?? mkdtempSync(join(tmpdir(), "iigorbot-config-test-"));
   try {
     return spawnSync(process.execPath, ["--env-file-if-exists=.env", entry], {
       env: {
         ...environment,
         NODE_V8_COVERAGE: process.env.NODE_V8_COVERAGE,
       },
-      cwd: directory,
+      cwd: temporaryDirectory,
       encoding: "utf8",
     });
   } finally {
     if (cwd === undefined) {
-      rmSync(directory, { recursive: true, force: true });
+      rmSync(temporaryDirectory, { recursive: true, force: true });
     }
   }
 }
@@ -101,15 +101,10 @@ test("storage failure produces a safe error without exposing path or secrets", (
   try {
     const blocked = join(cwd, "synthetic-private-path");
     writeFileSync(blocked, "not a directory");
-    const result = run(
-      { ...validEnvironment, SQLITE_PATH: join(blocked, "test.sqlite") },
-      cwd,
-    );
+    const result = run({ ...validEnvironment, SQLITE_PATH: join(blocked, "test.sqlite") }, cwd);
     expect(result.status).toBe(1);
     expect(result.stdout).toBe("");
-    expect(result.stderr).toContain(
-      "Unable to initialize or close SQLite storage",
-    );
+    expect(result.stderr).toContain("Unable to initialize or close SQLite storage");
     expect(result.stderr).not.toContain(blocked);
     expect(result.stderr).not.toContain(validEnvironment.TELEGRAM_BOT_TOKEN);
   } finally {

@@ -22,19 +22,27 @@ export async function reactToOrdinaryMessage(
     identity.scope_id !== ownerId ||
     identity.connection_id !== "" ||
     !validReaction(emoji)
-  )
+  ) {
     return false;
+  }
+
   const preferences = storage.getPreferences(identity.bot_id, ownerId);
-  const probability =
-    preferences.reactionProbability ?? policy.reactionProbability;
-  if (
-    preferences.reactionsEnabled === false ||
-    probability === 0 ||
-    !storage.reactionDecision(identity, messageId, generation, probability)
-  )
+  if (preferences.reactionsEnabled === false) {
     return false;
-  if (!storage.claimOrdinaryReaction(identity, messageId, generation))
+  }
+
+  // Record a first refusal even at zero. A later zero also blocks an older approval.
+  const probability = preferences.reactionProbability ?? policy.reactionProbability;
+  const allowed = storage.reactionDecision(identity, messageId, generation, probability);
+
+  if (!allowed || probability === 0) {
     return false;
+  }
+
+  if (!storage.claimOrdinaryReaction(identity, messageId, generation)) {
+    return false;
+  }
+
   // Conservatively claim before the network call: an uncertain outcome is never retried.
   return transport.setMessageReaction(
     { mode: "ordinary", chatId: identity.scope_id, messageId },

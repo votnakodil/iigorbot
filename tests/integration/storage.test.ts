@@ -5,9 +5,10 @@ import { Database } from "node:sqlite";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import { Storage } from "../../src/storage/index.ts";
 
-let directory: string;
-let path: string;
-let opened: Storage | undefined;
+let temporaryDirectory: string;
+let databasePath: string;
+let storage: Storage | undefined;
+
 const identity = {
   bot_id: "123",
   mode: "ordinary",
@@ -16,19 +17,21 @@ const identity = {
 } as const;
 
 beforeEach(() => {
-  directory = mkdtempSync(join(tmpdir(), "iigorbot-storage-"));
-  path = join(directory, "nested", "test.sqlite");
-});
-afterEach(() => {
-  opened?.close();
-  opened = undefined;
-  rmSync(directory, { recursive: true, force: true });
+  temporaryDirectory = mkdtempSync(join(tmpdir(), "iigorbot-storage-"));
+  databasePath = join(temporaryDirectory, "nested", "test.sqlite");
 });
 
-test("creates private file and parent, uses WAL and persists across reopening", () => {
-  opened = Storage.open(path);
-  expect(existsSync(path)).toBe(true);
-  expect(opened.diagnostics()).toEqual({
+afterEach(() => {
+  storage?.close();
+  storage = undefined;
+  rmSync(temporaryDirectory, { recursive: true, force: true });
+});
+
+test("creates private file and parent, uses WAL", () => {
+  storage = Storage.open(databasePath);
+
+  expect(existsSync(databasePath)).toBe(true);
+  expect(storage.diagnostics()).toEqual({
     sqliteVersion: expect.stringMatching(/^3\./),
     schemaVersion: 4,
     journalMode: "wal",
@@ -36,89 +39,115 @@ test("creates private file and parent, uses WAL and persists across reopening", 
     foreignKeys: 1,
     busyTimeout: 2000,
   });
-  expect(statSync(path).mode & 0o777).toBe(0o600);
-  expect(statSync(join(directory, "nested")).mode & 0o777).toBe(0o700);
-  const first = opened.createConversation(identity);
-  {
-    using db = new Database(path);
-    expect(db.prepare("PRAGMA journal_mode").get()?.journal_mode).toBe("wal");
-    expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(4);
-    expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe(
-      "ok",
-    );
-    expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
-    expect(
-      db
-        .prepare(
-          "SELECT name FROM pragma_table_list WHERE strict=1 AND schema='main'",
-        )
-        .all(),
-    ).toHaveLength(17);
-  }
-  opened.close();
-  opened = Storage.open(path);
-  expect(opened.getConversation(identity)).toEqual(first);
+  expect(statSync(databasePath).mode & 0o777).toBe(0o600);
+  expect(statSync(join(temporaryDirectory, "nested")).mode & 0o777).toBe(0o700);
 });
 
-test("enforces SQL checks, uniqueness and foreign keys", () => {
-  opened = Storage.open(path);
-  using db = new Database(path, { enableForeignKeyConstraints: true });
-  const convo = opened.createConversation(identity);
-  expect(() =>
-    db
-      .prepare("UPDATE conversations SET generation=-1 WHERE id=?")
-      .run(convo.id),
-  ).toThrow();
-  expect(() =>
-    db
-      .prepare("UPDATE conversations SET mode='invalid' WHERE id=?")
-      .run(convo.id),
-  ).toThrow();
-  expect(() =>
-    db
-      .prepare(
-        "INSERT INTO conversations SELECT 'new',bot_id,mode,connection_id,scope_id,state,generation,manual_until,updated_at FROM conversations",
-      )
-      .run(),
-  ).toThrow();
-  expect(() =>
-    db
-      .prepare(
-        "INSERT INTO chat_settings VALUES('missing',1,'{}',0,'null','null')",
-      )
-      .run(),
-  ).toThrow();
-  expect(() =>
-    db
-      .prepare("INSERT INTO chat_settings VALUES(?,2,'{}',0,'null','null')")
-      .run(convo.id),
-  ).toThrow();
-  expect(() =>
-    db
-      .prepare(
-        "INSERT INTO chat_settings VALUES(?,1,'invalid',0,'null','null')",
-      )
-      .run(convo.id),
-  ).toThrow();
+test("persists a conversation across reopening", () => {
+  storage = Storage.open(databasePath);
+
+  const conversation = storage.createConversation(identity);
+
+  storage.close();
+  storage = Storage.open(databasePath);
+
+  const restoredConversation = storage.getConversation(identity);
+
+  expect(restoredConversation).toEqual(conversation);
+});
+
+test("stores 17 strict tables with schema 4 and valid references", () => {
+  storage = Storage.open(databasePath);
+
+  using database = new Database(databasePath);
+
+  expect(database.prepare("PRAGMA journal_mode").get()?.journal_mode).toBe("wal");
+  expect(database.prepare("PRAGMA user_version").get()?.user_version).toBe(4);
+  expect(database.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
+  expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(
+    database.prepare("SELECT name FROM pragma_table_list WHERE strict=1 AND schema='main'").all(),
+  ).toHaveLength(17);
+});
+
+test("rejects duplicate conversation identities even with different ids", () => {
+  storage = Storage.open(databasePath);
+  storage.createConversation(identity);
+
+  using database = new Database(databasePath);
+  const duplicate = database.prepare(`
+    INSERT INTO conversations(id, bot_id, mode, connection_id, scope_id, updated_at)
+    SELECT 'new', bot_id, mode, connection_id, scope_id, updated_at
+    FROM conversations
+  `);
+
+  expect(() => duplicate.run()).toThrow(
+    /UNIQUE constraint failed: conversations.bot_id, conversations.mode, conversations.connection_id, conversations.scope_id/,
+  );
+});
+
+test("enforces conversation mode, generation, required fields and STRICT types", () => {
+  storage = Storage.open(databasePath);
+  const conversation = storage.createConversation(identity);
+
+  using database = new Database(databasePath);
+  const setGeneration = database.prepare("UPDATE conversations SET generation=? WHERE id=?");
+  const setMode = database.prepare("UPDATE conversations SET mode=? WHERE id=?");
+
+  expect(() => setGeneration.run(-1, conversation.id)).toThrow(
+    "CHECK constraint failed: generation>=0",
+  );
+  expect(() => setGeneration.run("invalid", conversation.id)).toThrow(
+    "cannot store TEXT value in INTEGER column conversations.generation",
+  );
+  expect(() => setMode.run(null, conversation.id)).toThrow(
+    "NOT NULL constraint failed: conversations.mode",
+  );
+  expect(() => setMode.run("invalid", conversation.id)).toThrow("CHECK constraint failed: mode IN");
+});
+
+test("enforces settings references, flags and JSON with the same valid insert", () => {
+  storage = Storage.open(databasePath);
+  const conversation = storage.createConversation(identity);
+
+  using database = new Database(databasePath, { enableForeignKeyConstraints: true });
+  const insert = database.prepare(`
+    INSERT INTO chat_settings (
+      conversation_id, allow_auto, tool_policy, owner_pause, style, retention, access_inherited
+    )
+    VALUES (?, ?, ?, 0, 'null', 'null', ?)
+  `);
+
+  expect(() => insert.run("missing", 1, "{}", 0)).toThrow("FOREIGN KEY constraint failed");
+  expect(() => insert.run(conversation.id, 2, "{}", 0)).toThrow(
+    "CHECK constraint failed: allow_auto",
+  );
+  expect(() => insert.run(conversation.id, 1, "invalid", 0)).toThrow(
+    "CHECK constraint failed: json_valid(tool_policy)",
+  );
+  expect(() => insert.run(conversation.id, 1, "{}", 2)).toThrow(
+    "CHECK constraint failed: access_inherited",
+  );
+  expect(insert.run(conversation.id, 1, "{}", 0).changes).toBe(1);
 });
 
 test("refuses a newer schema and releases failed initialization connection", () => {
-  opened = Storage.open(path);
-  opened.close();
+  storage = Storage.open(databasePath);
+  storage.close();
   {
-    using db = new Database(path);
-    db.exec("PRAGMA user_version=5");
+    using database = new Database(databasePath);
+    database.exec("PRAGMA user_version=5");
   }
-  expect(() => Storage.open(path)).toThrow("Unsupported database schema");
-  using db = new Database(path, { timeout: 20 });
-  expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(5);
-  db.exec("BEGIN EXCLUSIVE; ROLLBACK");
+  expect(() => Storage.open(databasePath)).toThrow("Unsupported database schema");
+  using database = new Database(databasePath, { timeout: 20 });
+  expect(database.prepare("PRAGMA user_version").get()?.user_version).toBe(5);
+  database.exec("BEGIN EXCLUSIVE; ROLLBACK");
 });
 
 test("online backup restores committed WAL data without overwriting destinations", async () => {
-  opened = Storage.open(path);
-  const row = opened.createConversation(identity);
-  opened.addMessage({
+  storage = Storage.open(databasePath);
+  const row = storage.createConversation(identity);
+  storage.addMessage({
     conversation_id: row.id,
     role: "user",
     source_update_id: null,
@@ -127,12 +156,12 @@ test("online backup restores committed WAL data without overwriting destinations
     created_at: 123,
     turn_id: "turn",
   });
-  const backup = join(directory, "restore", "backup.sqlite");
-  const running = opened.backupTo(backup);
-  expect(() => opened?.close()).toThrow("Backup in progress");
+  const backup = join(temporaryDirectory, "restore", "backup.sqlite");
+  const running = storage.backupTo(backup);
+  expect(() => storage?.close()).toThrow("Backup in progress");
   await running;
   expect(statSync(backup).mode & 0o777).toBe(0o600);
-  await expect(opened.backupTo(backup)).rejects.toThrow();
+  await expect(storage.backupTo(backup)).rejects.toThrow("EEXIST");
   const restored = Storage.open(backup);
   try {
     expect(restored.getConversation(identity)).toEqual(row);
@@ -140,18 +169,16 @@ test("online backup restores committed WAL data without overwriting destinations
   } finally {
     restored.close();
   }
-  using db = new Database(backup);
-  expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe(
-    "ok",
-  );
-  expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+  using database = new Database(backup);
+  expect(database.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
+  expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
 test("validates runtime limits and handles closed storage", async () => {
-  expect(() => Storage.open(path, 0)).toThrow("Invalid interaction limit");
-  opened = Storage.open(path);
-  opened.close();
-  await expect(
-    opened.backupTo(join(directory, "backup.sqlite")),
-  ).rejects.toThrow("Backup unavailable");
+  expect(() => Storage.open(databasePath, 0)).toThrow("Invalid interaction limit");
+  storage = Storage.open(databasePath);
+  storage.close();
+  await expect(storage.backupTo(join(temporaryDirectory, "backup.sqlite"))).rejects.toThrow(
+    "Backup unavailable",
+  );
 });

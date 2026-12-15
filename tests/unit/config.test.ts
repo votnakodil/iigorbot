@@ -96,9 +96,7 @@ describe("loadConfig", () => {
     "STT_API_URL",
     "STT_MODEL_ID",
   ])("requires %s", (name) => {
-    expect(() =>
-      loadConfig({ ...validEnvironment, [name]: undefined }),
-    ).toThrow(name);
+    expect(() => loadConfig({ ...validEnvironment, [name]: undefined })).toThrow(name);
   });
 
   test.each([
@@ -138,9 +136,7 @@ describe("loadConfig", () => {
     ["NODE_ENV", "staging"],
     ["LOG_LEVEL", "verbose"],
   ])("rejects an invalid %s", (name, value) => {
-    expect(() => loadConfig({ ...validEnvironment, [name]: value })).toThrow(
-      name,
-    );
+    expect(() => loadConfig({ ...validEnvironment, [name]: value })).toThrow(name);
   });
 
   test("accepts explicit false and empty optional keys independently of other tools", () => {
@@ -166,9 +162,7 @@ describe("loadConfig", () => {
     ["DEEPL_ENABLED", "DEEPL_API_KEY", undefined],
     ["DEEPL_ENABLED", "DEEPL_API_KEY", " "],
   ])("requires a key when %s is true", (flag, key, value) => {
-    expect(() =>
-      loadConfig({ ...validEnvironment, [flag]: "true", [key]: value }),
-    ).toThrow(key);
+    expect(() => loadConfig({ ...validEnvironment, [flag]: "true", [key]: value })).toThrow(key);
   });
 
   test("does not consult process.env or retain configuration between calls", () => {
@@ -176,8 +170,7 @@ describe("loadConfig", () => {
       validEnvironment.TELEGRAM_OWNER_USER_ID,
     );
     expect(
-      loadConfig({ ...validEnvironment, TELEGRAM_OWNER_USER_ID: "123" })
-        .telegram.ownerUserId,
+      loadConfig({ ...validEnvironment, TELEGRAM_OWNER_USER_ID: "123" }).telegram.ownerUserId,
     ).toBe("123");
     expect(() => loadConfig({})).toThrow(ConfigurationError);
   });

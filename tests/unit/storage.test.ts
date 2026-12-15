@@ -1,5 +1,6 @@
 import { Database } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { z as zod } from "zod";
 import {
   type ConversationIdentity,
   type Job,
@@ -96,22 +97,20 @@ describe("conversation memory", () => {
       { ...identity, scope_id: "90071992547409998" },
       { ...identity, bot_id: "90071992547410000" },
     ];
-    const ids = variants.map((v) => storage.createConversation(v, at).id);
+    const ids = variants.map((variant) => storage.createConversation(variant, at).id);
     expect(new Set(ids).size).toBe(variants.length);
-    for (const v of variants) {
-      const row = storage.getConversation(v);
-      expect(row).toMatchObject(v);
-      expect(row?.id).toBe(storage.createConversation(v, at + 1).id);
+    for (const variant of variants) {
+      const row = storage.getConversation(variant);
+      expect(row).toMatchObject(variant);
+      expect(row?.id).toBe(storage.createConversation(variant, at + 1).id);
     }
-    expect(
-      storage.getConversation({ ...identity, scope_id: "missing" }),
-    ).toBeUndefined();
-    expect(() =>
-      storage.createConversation({ ...identity, mode: "business" }),
-    ).toThrow();
-    expect(() =>
-      storage.createConversation({ ...identity, connection_id: "unexpected" }),
-    ).toThrow();
+    expect(storage.getConversation({ ...identity, scope_id: "missing" })).toBeUndefined();
+    expect(() => storage.createConversation({ ...identity, mode: "business" })).toThrow(
+      zod.ZodError,
+    );
+    expect(() => storage.createConversation({ ...identity, connection_id: "unexpected" })).toThrow(
+      zod.ZodError,
+    );
   });
 
   test("orders same timestamps by insertion and returns complete latest turns", () => {
@@ -119,23 +118,25 @@ describe("conversation memory", () => {
     storage.addMessage(message({ content: "2", turn_id: "turn-2" }));
     storage.addMessage(message({ content: "3", turn_id: "turn-2" }));
     storage.addMessage(message({ content: "4", turn_id: "turn-3" }));
-    storage.addMessage(
-      message({ content: "5", turn_id: "turn-3", role: "assistant" }),
-    );
-    expect(storage.history(conversation).map((v) => v.content)).toEqual([
+    storage.addMessage(message({ content: "5", turn_id: "turn-3", role: "assistant" }));
+    expect(storage.history(conversation).map((message) => message.content)).toEqual([
       "1",
       "2",
       "3",
       "4",
       "5",
     ]);
-    expect(
-      storage.recentInteractions(conversation).map((v) => v.content),
-    ).toEqual(["2", "3", "4", "5"]);
-    expect(
-      storage.recentInteractions(conversation, 1).map((v) => v.content),
-    ).toEqual(["4", "5"]);
-    expect(() => storage.recentInteractions(conversation, 0)).toThrow();
+    expect(storage.recentInteractions(conversation).map((message) => message.content)).toEqual([
+      "2",
+      "3",
+      "4",
+      "5",
+    ]);
+    expect(storage.recentInteractions(conversation, 1).map((message) => message.content)).toEqual([
+      "4",
+      "5",
+    ]);
+    expect(() => storage.recentInteractions(conversation, 0)).toThrow("Invalid interaction limit");
   });
 
   test("deduplicates only source messages in the same conversation", () => {
@@ -144,20 +145,17 @@ describe("conversation memory", () => {
       scope_id: "other",
     }).id;
     const externalId = "90071992547409999";
-    storage.addMessage(
-      message({ source_message_id: externalId, source_update_id: "123" }),
+    storage.addMessage(message({ source_message_id: externalId, source_update_id: "123" }));
+    expect(() => storage.addMessage(message({ source_message_id: externalId }))).toThrow(
+      "UNIQUE constraint failed: messages.conversation_id, messages.source_message_id",
     );
-    expect(() =>
-      storage.addMessage(message({ source_message_id: externalId })),
-    ).toThrow();
     expect(
-      storage.addMessage(
-        message({ conversation_id: other, source_message_id: externalId }),
-      ).source_message_id,
+      storage.addMessage(message({ conversation_id: other, source_message_id: externalId }))
+        .source_message_id,
     ).toBe(externalId);
-    expect(() =>
-      storage.addMessage(message({ conversation_id: "missing" })),
-    ).toThrow();
+    expect(() => storage.addMessage(message({ conversation_id: "missing" }))).toThrow(
+      "FOREIGN KEY constraint failed",
+    );
   });
 
   test("sets state and clears only target history, increments generation and cancels pending work", () => {
@@ -168,14 +166,14 @@ describe("conversation memory", () => {
     storage.addMessage(message());
     storage.addMessage(message({ conversation_id: other }));
     storage.saveJobWithOutbox(job(), [part()]);
-    storage.saveJobWithOutbox(
-      job({ id: "job-2", idempotency_key: "key-2", status: "uncertain" }),
-      [part({ id: "part-2", job_id: "job-2", state: "uncertain" })],
-    );
+    storage.saveJobWithOutbox(job({ id: "job-2", idempotency_key: "key-2", status: "uncertain" }), [
+      part({ id: "part-2", job_id: "job-2", state: "uncertain" }),
+    ]);
     storage.addJob(job({ id: "other-job", conversation_id: other }));
-    expect(
-      storage.setConversationState(conversation, "active", at + 100, at),
-    ).toMatchObject({ state: "active", manual_until: at + 100 });
+    expect(storage.setConversationState(conversation, "active", at + 100, at)).toMatchObject({
+      state: "active",
+      manual_until: at + 100,
+    });
     expect(storage.clearHistory(conversation, at + 1).generation).toBe(1);
     expect(storage.history(conversation)).toEqual([]);
     expect(storage.history(other)).toHaveLength(1);
@@ -184,12 +182,8 @@ describe("conversation memory", () => {
     expect(storage.getJob("job-2")?.status).toBe("uncertain");
     expect(storage.getOutbox("job-2")[0]?.state).toBe("uncertain");
     expect(storage.getJob("other-job")?.status).toBe("queued");
-    expect(storage.incrementGeneration(conversation, at + 2).generation).toBe(
-      2,
-    );
-    expect(() =>
-      storage.addJob(job({ id: "stale", idempotency_key: "stale" })),
-    ).toThrow("Stale");
+    expect(storage.incrementGeneration(conversation, at + 2).generation).toBe(2);
+    expect(() => storage.addJob(job({ id: "stale", idempotency_key: "stale" }))).toThrow("Stale");
   });
 
   test("keeps stored settings per dialog with independent tool policies", () => {
@@ -210,9 +204,9 @@ describe("conversation memory", () => {
       owner_pause: true,
     });
     expect(storage.getSettings("other")).toBeUndefined();
-    expect(() =>
-      storage.saveSettings({ ...settings, conversation_id: "other" }),
-    ).toThrow();
+    expect(() => storage.saveSettings({ ...settings, conversation_id: "other" })).toThrow(
+      "FOREIGN KEY constraint failed",
+    );
   });
 
   test("stores SQL metacharacters literally", () => {
@@ -220,94 +214,95 @@ describe("conversation memory", () => {
     const row = storage.addMessage(message({ content: payload }));
     expect(row.content).toBe(payload);
     expect(storage.history(conversation)).toHaveLength(1);
-    expect(
-      storage.createConversation({ ...identity, scope_id: payload }).scope_id,
-    ).toBe(payload);
+    expect(storage.createConversation({ ...identity, scope_id: payload }).scope_id).toBe(payload);
   });
 });
 
 describe("jobs, outbox and updates", () => {
   test("deduplicates per bot and validates cursor prefix", () => {
-    const u = update();
-    expect(storage.registerUpdate(u)).toBe(true);
-    expect(storage.registerUpdate(u)).toBe(false);
-    expect(storage.registerUpdate({ ...u, bot_id: "different" })).toBe(true);
-    expect(storage.hasUpdate(u.bot_id, u.update_id)).toBe(true);
-    expect(storage.getCursor(u.bot_id)).toBeUndefined();
+    const processedUpdate = update();
+    expect(storage.registerUpdate(processedUpdate)).toBe(true);
+    expect(storage.registerUpdate(processedUpdate)).toBe(false);
+    expect(storage.registerUpdate({ ...processedUpdate, bot_id: "different" })).toBe(true);
+    expect(storage.hasUpdate(processedUpdate.bot_id, processedUpdate.update_id)).toBe(true);
+    expect(storage.getCursor(processedUpdate.bot_id)).toBeUndefined();
     expect(() =>
-      storage.saveCursor(u.bot_id, undefined, ["1", u.update_id], at),
-    ).toThrow();
-    const cursor = storage.saveCursor(u.bot_id, undefined, [u.update_id], at);
-    expect(cursor.last_committed_offset).toBe("90071992547410002");
-    expect(storage.getCursor(u.bot_id)).toEqual(cursor);
-    expect(() => storage.saveCursor(u.bot_id, undefined, [], at)).toThrow(
-      "Stale",
+      storage.saveCursor(processedUpdate.bot_id, undefined, ["1", processedUpdate.update_id], at),
+    ).toThrow("Invalid or unprocessed polling prefix");
+    const cursor = storage.saveCursor(
+      processedUpdate.bot_id,
+      undefined,
+      [processedUpdate.update_id],
+      at,
     );
+    expect(cursor.last_committed_offset).toBe("90071992547410002");
+    expect(storage.getCursor(processedUpdate.bot_id)).toEqual(cursor);
+    expect(() => storage.saveCursor(processedUpdate.bot_id, undefined, [], at)).toThrow("Stale");
     expect(() =>
       storage.saveCursor(
-        u.bot_id,
+        processedUpdate.bot_id,
         cursor.last_committed_offset,
-        [u.update_id],
+        [processedUpdate.update_id],
         at,
       ),
-    ).toThrow();
+    ).toThrow("Invalid or unprocessed polling prefix");
     expect(storage.getCursor("different")).toBeUndefined();
   });
 
   test("commits ordered updates, jobs and cursor together and does not reinsert a recorded update", () => {
-    const u = update();
-    const c = storage.commitUpdates(
-      u.bot_id,
+    const processedUpdate = update();
+    const cursor = storage.commitUpdates(
+      processedUpdate.bot_id,
       undefined,
-      [{ update: u, jobs: [job()] }],
+      [{ update: processedUpdate, jobs: [job()] }],
       at,
     );
-    expect(storage.hasUpdate(u.bot_id, u.update_id)).toBe(true);
+    expect(storage.hasUpdate(processedUpdate.bot_id, processedUpdate.update_id)).toBe(true);
     expect(storage.getJob("job-1")).toEqual(job());
-    expect(c.last_committed_offset).toBe("90071992547410002");
+    expect(cursor.last_committed_offset).toBe("90071992547410002");
     const next = update({ update_id: "90071992547410004" });
     storage.registerUpdate(next);
     storage.commitUpdates(
-      u.bot_id,
-      c.last_committed_offset,
+      processedUpdate.bot_id,
+      cursor.last_committed_offset,
       [{ update: next, jobs: [job()] }],
       at + 1,
     );
-    expect(storage.getCursor(u.bot_id)?.last_committed_offset).toBe(
+    expect(storage.getCursor(processedUpdate.bot_id)?.last_committed_offset).toBe(
       "90071992547410005",
     );
   });
 
   test("rolls back all writes on duplicate job or unordered prefix", () => {
-    const u = update();
+    const processedUpdate = update();
     const next = update({ update_id: "90071992547410002" });
     expect(() =>
       storage.commitUpdates(
-        u.bot_id,
+        processedUpdate.bot_id,
         undefined,
         [
-          { update: u, jobs: [job()] },
+          { update: processedUpdate, jobs: [job()] },
           { update: next, jobs: [job({ id: "job-2" })] },
         ],
         at,
       ),
-    ).toThrow();
-    expect(storage.hasUpdate(u.bot_id, u.update_id)).toBe(false);
-    expect(storage.hasUpdate(u.bot_id, next.update_id)).toBe(false);
+    ).toThrow("UNIQUE constraint failed: jobs.conversation_id, jobs.idempotency_key");
+    expect(storage.hasUpdate(processedUpdate.bot_id, processedUpdate.update_id)).toBe(false);
+    expect(storage.hasUpdate(processedUpdate.bot_id, next.update_id)).toBe(false);
     expect(storage.getJob("job-1")).toBeUndefined();
-    expect(storage.getCursor(u.bot_id)).toBeUndefined();
+    expect(storage.getCursor(processedUpdate.bot_id)).toBeUndefined();
     expect(() =>
       storage.commitUpdates(
-        u.bot_id,
+        processedUpdate.bot_id,
         undefined,
         [
           { update: next, jobs: [] },
-          { update: u, jobs: [] },
+          { update: processedUpdate, jobs: [] },
         ],
         at,
       ),
-    ).toThrow();
-    expect(storage.hasUpdate(u.bot_id, next.update_id)).toBe(false);
+    ).toThrow("Unordered polling prefix");
+    expect(storage.hasUpdate(processedUpdate.bot_id, next.update_id)).toBe(false);
   });
 
   test("rejects cross-bot jobs and updates", () => {
@@ -315,19 +310,19 @@ describe("jobs, outbox and updates", () => {
       ...identity,
       bot_id: "other",
     }).id;
-    const u = update();
+    const processedUpdate = update();
     expect(() =>
       storage.commitUpdates(
-        u.bot_id,
+        processedUpdate.bot_id,
         undefined,
-        [{ update: u, jobs: [job({ conversation_id: other })] }],
+        [{ update: processedUpdate, jobs: [job({ conversation_id: other })] }],
         at,
       ),
     ).toThrow("Mismatched job bot");
     expect(() =>
-      storage.commitUpdates("other", undefined, [{ update: u, jobs: [] }], at),
+      storage.commitUpdates("other", undefined, [{ update: processedUpdate, jobs: [] }], at),
     ).toThrow("Mismatched update bot");
-    expect(storage.hasUpdate(u.bot_id, u.update_id)).toBe(false);
+    expect(storage.hasUpdate(processedUpdate.bot_id, processedUpdate.update_id)).toBe(false);
   });
 
   test("keeps idempotency scoped to a conversation", () => {
@@ -336,131 +331,124 @@ describe("jobs, outbox and updates", () => {
       scope_id: "other",
     }).id;
     storage.addJob(job());
-    expect(() => storage.addJob(job({ id: "duplicate" }))).toThrow();
+    expect(() => storage.addJob(job({ id: "duplicate" }))).toThrow(
+      "UNIQUE constraint failed: jobs.conversation_id, jobs.idempotency_key",
+    );
     storage.addJob(job({ id: "other", conversation_id: other }));
     expect(storage.getJob("other")?.conversation_id).toBe(other);
   });
 
   test("saves job and ordered outbox, rejects duplicate parts and invalid destination", () => {
-    expect(() =>
-      storage.saveJobWithOutbox(job(), [part(), part({ id: "duplicate" })]),
-    ).toThrow();
+    expect(() => storage.saveJobWithOutbox(job(), [part(), part({ id: "duplicate" })])).toThrow(
+      "UNIQUE constraint failed: outbox.job_id, outbox.part",
+    );
     expect(storage.getJob("job-1")).toBeUndefined();
     expect(storage.getOutbox("job-1")).toHaveLength(0);
+    expect(() => storage.saveJobWithOutbox(job(), [part({ job_id: "other" })])).toThrow(
+      "Mismatched outbox job",
+    );
     expect(() =>
-      storage.saveJobWithOutbox(job(), [part({ job_id: "other" })]),
-    ).toThrow();
-    expect(() =>
-      storage.saveJobWithOutbox(job(), [
-        part({ destination: { ...identity, scope_id: "other" } }),
-      ]),
+      storage.saveJobWithOutbox(job(), [part({ destination: { ...identity, scope_id: "other" } })]),
     ).toThrow("destination");
-    expect(() =>
-      storage.saveJobWithOutbox(job(), [part({ generation: 1 })]),
-    ).toThrow("generation");
+    expect(() => storage.saveJobWithOutbox(job(), [part({ generation: 1 })])).toThrow("generation");
     const second = part({ id: "part-2", part: 1 });
     storage.saveJobWithOutbox(job(), [second, part()]);
     expect(storage.getOutbox("job-1")).toEqual([part(), second]);
-    expect(() =>
-      storage.addOutbox(part({ id: "part-3", state: "sent", part: 3 })),
-    ).toThrow();
+    expect(() => storage.addOutbox(part({ id: "part-3", state: "sent", part: 3 }))).toThrow(
+      "CHECK constraint failed: state<>'sent' OR sent_at IS NOT NULL",
+    );
   });
 });
 
 describe("migration and transaction mechanism", () => {
   test("rolls back schema and version on invalid migration", () => {
-    using db = new Database(":memory:");
+    using database = new Database(":memory:");
     expect(() =>
-      migrate(db, [
+      migrate(database, [
         ...migrations,
         {
           version: 5,
           sql: "CREATE TABLE test_failure (id INTEGER); INVALID SQL;",
         },
       ]),
-    ).toThrow();
-    expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(0);
-    expect(
-      db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all(),
-    ).toEqual([]);
-    migrate(db);
-    expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(4);
-    expect(() => migrate(db, [{ version: 2, sql: "SELECT 1" }])).toThrow(
-      "sequence",
-    );
+    ).toThrow(/INVALID.*syntax error/);
+    expect(database.prepare("PRAGMA user_version").get()?.user_version).toBe(0);
+    expect(database.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all()).toEqual([]);
+    migrate(database);
+    expect(database.prepare("PRAGMA user_version").get()?.user_version).toBe(4);
+    expect(() => migrate(database, [{ version: 2, sql: "SELECT 1" }])).toThrow("sequence");
   });
 
   test("rejects nested transactions and rolls back", () => {
-    using db = new Database(":memory:");
-    db.exec("CREATE TABLE sample (id INTEGER)");
+    using database = new Database(":memory:");
+    database.exec("CREATE TABLE sample (id INTEGER)");
     expect(() =>
-      atomic(db, () => {
-        db.exec("INSERT INTO sample VALUES (1)");
-        atomic(db, () => db.exec("INSERT INTO sample VALUES (2)"));
+      atomic(database, () => {
+        database.exec("INSERT INTO sample (id) VALUES (1)");
+        atomic(database, () => database.exec("INSERT INTO sample (id) VALUES (2)"));
       }),
     ).toThrow("Nested");
-    expect(db.prepare("SELECT * FROM sample").all()).toEqual([]);
+    expect(database.prepare("SELECT * FROM sample").all()).toEqual([]);
   });
 
   test("rejects asynchronous transaction results before committing", () => {
-    using db = new Database(":memory:");
-    db.exec("CREATE TABLE sample (id INTEGER)");
+    using database = new Database(":memory:");
+    database.exec("CREATE TABLE sample (id INTEGER)");
     expect(() =>
-      atomic(db, () => {
-        db.exec("INSERT INTO sample VALUES (1)");
+      atomic(database, () => {
+        database.exec("INSERT INTO sample (id) VALUES (1)");
         return Promise.resolve();
       }),
     ).toThrow("Async");
-    expect(db.prepare("SELECT * FROM sample").all()).toEqual([]);
+    expect(database.prepare("SELECT * FROM sample").all()).toEqual([]);
   });
 });
 
 test("deduplicates source updates without message IDs only for inbound user messages", () => {
   storage.addMessage(message({ source_update_id: "123" }));
-  expect(() =>
-    storage.addMessage(message({ source_update_id: "123" })),
-  ).toThrow();
-  expect(
-    storage.addMessage(message({ source_update_id: "123", role: "assistant" }))
-      .role,
-  ).toBe("assistant");
+  expect(() => storage.addMessage(message({ source_update_id: "123" }))).toThrow(
+    "UNIQUE constraint failed: messages.conversation_id, messages.source_update_id",
+  );
+  expect(storage.addMessage(message({ source_update_id: "123", role: "assistant" })).role).toBe(
+    "assistant",
+  );
 });
 
 test("persists inbound memory in the same update transaction", () => {
-  const u = update();
-  const incoming = message({ source_update_id: u.update_id });
+  const processedUpdate = update();
+  const incoming = message({ source_update_id: processedUpdate.update_id });
   expect(() =>
     storage.commitUpdates(
-      u.bot_id,
+      processedUpdate.bot_id,
       undefined,
-      [{ update: u, jobs: [job(), job()], messages: [incoming] }],
+      [{ update: processedUpdate, jobs: [job(), job()], messages: [incoming] }],
       at,
     ),
-  ).toThrow();
+  ).toThrow("UNIQUE constraint failed: jobs.");
   expect(storage.history(conversation)).toEqual([]);
-  expect(storage.hasUpdate(u.bot_id, u.update_id)).toBe(false);
+  expect(storage.hasUpdate(processedUpdate.bot_id, processedUpdate.update_id)).toBe(false);
   expect(() =>
     storage.commitUpdates(
-      u.bot_id,
+      processedUpdate.bot_id,
       undefined,
-      [{ update: u, jobs: [], messages: [message()] }],
+      [{ update: processedUpdate, jobs: [], messages: [message()] }],
       at,
     ),
   ).toThrow("Mismatched update message");
   storage.commitUpdates(
-    u.bot_id,
+    processedUpdate.bot_id,
     undefined,
-    [{ update: u, jobs: [job()], messages: [incoming] }],
+    [{ update: processedUpdate, jobs: [job()], messages: [incoming] }],
     at,
   );
   expect(storage.history(conversation)).toHaveLength(1);
 });
 
 test("rejects async callbacks before executing them", () => {
-  using db = new Database(":memory:");
+  using database = new Database(":memory:");
   let called = false;
   expect(() =>
-    atomic(db, async () => {
+    atomic(database, async () => {
       called = true;
     }),
   ).toThrow("Async");

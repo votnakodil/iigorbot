@@ -1,11 +1,7 @@
 import { GrammyError, HttpError } from "grammy";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { Storage } from "../../src/storage/index.ts";
-import {
-  type PollingRequest,
-  request,
-  type TelegramTransport,
-} from "../../src/telegram/api.ts";
+import { type PollingRequest, request, type TelegramTransport } from "../../src/telegram/api.ts";
 import { TelegramGateway } from "../../src/telegram/index.ts";
 import { normalizeBatch } from "../../src/telegram/normalize.ts";
 
@@ -97,17 +93,12 @@ test("normalizes ordinary and business IDs, negative chat ID, and rejects unsupp
 });
 test("invalid envelopes fail without acknowledging", () => {
   expect(() =>
-    normalizeBatch(
-      [{ update_id: Number.MAX_SAFE_INTEGER + 1 }],
-      "42",
-      "100",
-      clock,
-    ),
-  ).toThrow();
-  expect(() =>
-    normalizeBatch([message(3, 3), message(2, 2)], "42", "100", clock),
-  ).toThrow();
-  expect(() => normalizeBatch({}, "42", "100", clock)).toThrow();
+    normalizeBatch([{ update_id: Number.MAX_SAFE_INTEGER + 1 }], "42", "100", clock),
+  ).toThrow("Invalid Telegram update batch");
+  expect(() => normalizeBatch([message(3, 3), message(2, 2)], "42", "100", clock)).toThrow(
+    "Unordered Telegram update batch",
+  );
+  expect(() => normalizeBatch({}, "42", "100", clock)).toThrow("Invalid Telegram update batch");
 });
 test("authorization rejects callers, missing fields, groups, bot and commands without history", async () => {
   await gateway([
@@ -129,11 +120,13 @@ test("authorization rejects callers, missing fields, groups, bot and commands wi
   ]).run(abort.signal);
   const administrativeChat = storage.getConversation(identity);
   expect(administrativeChat).toBeDefined();
-  if (administrativeChat)
+  if (administrativeChat) {
     expect(storage.history(administrativeChat.id)).toEqual([]);
+  }
   expect(storage.getCursor("42")?.last_committed_offset).toBe("8");
-  for (let id = 1; id <= 7; id++)
+  for (let id = 1; id <= 7; id++) {
     expect(storage.hasUpdate("42", String(id))).toBe(true);
+  }
 });
 test("persists complete prefix, gaps, duplicates and empty batches; advances only after commit", async () => {
   await gateway([
@@ -142,15 +135,17 @@ test("persists complete prefix, gaps, duplicates and empty batches; advances onl
     [message(10, 1), message(12, 2)],
     [message(20, 3)],
   ]).run(abort.signal);
-  expect(calls.map((x) => x.offset)).toEqual([undefined, 13, 13, 13, 21]);
-  const convo = storage.getConversation(identity);
-  if (!convo) throw new Error("missing conversation");
-  expect(storage.history(convo.id)).toHaveLength(3);
-  const job = storage.getJob(JSON.stringify([convo.id, "1"]));
+  expect(calls.map((call) => call.offset)).toEqual([undefined, 13, 13, 13, 21]);
+  const conversation = storage.getConversation(identity);
+  if (!conversation) {
+    throw new Error("missing conversation");
+  }
+  expect(storage.history(conversation.id)).toHaveLength(3);
+  const job = storage.getJob(JSON.stringify([conversation.id, "1"]));
   expect(job?.payload).toEqual({
-    message_id: storage.history(convo.id)[0]?.id,
+    message_id: storage.history(conversation.id)[0]?.id,
   });
-  expect(job?.generation).toBe(convo.generation);
+  expect(job?.generation).toBe(conversation.generation);
 });
 test("resumption uses saved offset and accepts new epoch with smaller and colliding IDs", async () => {
   await gateway([[message(10, 1), message(1000, 2)]]).run(abort.signal);
@@ -164,31 +159,31 @@ test("resumption uses saved offset and accepts new epoch with smaller and collid
   calls = [];
   clock += 6 * day;
   await gateway([[], [message(10, 3)], [message(10, 3)]]).run(abort.signal);
-  expect(calls.map((x) => x.offset)).toEqual([undefined, undefined, 11, 11]);
+  expect(calls.map((call) => call.offset)).toEqual([undefined, undefined, 11, 11]);
   expect(storage.getCursor("42")).toMatchObject({
     epoch: 1,
     last_committed_offset: "11",
   });
   expect(storage.hasUpdate("42", "10", 0)).toBe(true);
   expect(storage.hasUpdate("42", "10", 1)).toBe(true);
-  const convo = storage.getConversation(identity);
-  if (!convo) throw new Error("missing conversation");
-  expect(storage.history(convo.id)).toHaveLength(3);
-  expect(storage.getJob(JSON.stringify([convo.id, "1"]))).toBeDefined();
+  const conversation = storage.getConversation(identity);
+  if (!conversation) {
+    throw new Error("missing conversation");
+  }
+  expect(storage.history(conversation.id)).toHaveLength(3);
+  expect(storage.getJob(JSON.stringify([conversation.id, "1"]))).toBeDefined();
 });
 test("invalid getMe does not poll", async () => {
-  await expect(
-    gateway([], { ...me, is_bot: false }).run(abort.signal),
-  ).rejects.toThrow("invalid getMe");
+  await expect(gateway([], { ...me, is_bot: false }).run(abort.signal)).rejects.toThrow(
+    "invalid getMe",
+  );
   expect(calls).toEqual([]);
 });
 test("transaction failure leaves cursor and history unchanged", async () => {
   const commit = vi.spyOn(storage, "commitUpdates").mockImplementation(() => {
     throw new Error("secret");
   });
-  await expect(gateway([[message(1, 1)]]).run(abort.signal)).rejects.toThrow(
-    "storage failure",
-  );
+  await expect(gateway([[message(1, 1)]]).run(abort.signal)).rejects.toThrow("storage failure");
   expect(storage.getCursor("42")).toBeUndefined();
   expect(storage.getConversation(identity)).toBeUndefined();
   expect(calls).toHaveLength(1);
@@ -224,7 +219,7 @@ test("retry network, 429 and 5xx; do not disclose API payload", async () => {
     .mockRejectedValueOnce(failure(500))
     .mockResolvedValue("ok");
   const logs: string[] = [];
-  const pending = request(action, abort.signal, (v) => logs.push(v));
+  const pending = request(action, abort.signal, (entry) => logs.push(entry));
   const result = expect(pending).resolves.toBe("ok");
   await vi.runAllTimersAsync();
   await result;
@@ -242,18 +237,12 @@ test.each([409, 401, 403])("stops on Telegram error %s", async (code) => {
         {},
       ),
     );
-  await expect(request(action, abort.signal, () => {})).rejects.not.toThrow(
-    "secret",
-  );
+  await expect(request(action, abort.signal, () => {})).rejects.not.toThrow("secret");
   expect(action).toHaveBeenCalledOnce();
 });
 test("cancels retry wait", async () => {
-  const action = vi
-    .fn()
-    .mockRejectedValue(new HttpError("secret", new Error("secret")));
-  const result = expect(
-    request(action, abort.signal, () => {}),
-  ).rejects.toThrow();
+  const action = vi.fn().mockRejectedValue(new HttpError("secret", new Error("secret")));
+  const result = expect(request(action, abort.signal, () => {})).rejects.toThrow();
   await Promise.resolve();
   abort.abort();
   await result;
@@ -287,8 +276,9 @@ test("grammY uses injected fetch for getMe and getUpdates with no network", asyn
   const { createTelegramTransport } = await import("../../src/telegram/api.ts");
   const fake = vi.fn(async (url: string | URL, options: unknown) => {
     expect(options).toMatchObject({ method: "POST" });
-    if (String(url).endsWith("/getMe"))
+    if (String(url).endsWith("/getMe")) {
       return Response.json({ ok: true, result: me });
+    }
     expect(String(url).endsWith("/getUpdates")).toBe(true);
     return Response.json({ ok: true, result: [message(1, 1)] });
   });
@@ -347,27 +337,21 @@ test("grammY transport forwards cancellation without contacting Telegram", async
       typeof options.signal !== "object" ||
       !("addEventListener" in options.signal) ||
       typeof options.signal.addEventListener !== "function"
-    )
+    ) {
       throw new Error("missing signal");
+    }
     const signal = options.signal;
     const addListener = signal.addEventListener;
     return new Promise<Response>((_, reject) => {
-      if (typeof addListener !== "function")
+      if (typeof addListener !== "function") {
         throw new Error("missing listener");
-      addListener.call(
-        signal,
-        "abort",
-        () => reject(new Error("mock cancelled")),
-        { once: true },
-      );
+      }
+      addListener.call(signal, "abort", () => reject(new Error("mock cancelled")), { once: true });
       ready();
     });
   });
   const result = expect(
-    api.getUpdates(
-      { timeout: 30, limit: 100, allowed_updates: ["message"] },
-      abort.signal,
-    ),
+    api.getUpdates({ timeout: 30, limit: 100, allowed_updates: ["message"] }, abort.signal),
   ).rejects.toThrow();
   await started;
   abort.abort();

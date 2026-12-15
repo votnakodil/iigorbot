@@ -32,31 +32,35 @@ const business: ConversationIdentity = {
   connection_id: "biz",
   scope_id: "200",
 };
-let folder: string;
-let path: string;
+let temporaryDirectory: string;
+let databasePath: string;
 let storage: Storage;
-let seq: number;
+let sequence: number;
 let offset: string | undefined;
 let time: number;
 let policy = defaultPolicy;
 let menu: AdminResponse | undefined;
 let menuId: number;
+
 beforeEach(() => {
-  folder = mkdtempSync(join(tmpdir(), "iigorbot-commands-"));
-  path = join(folder, "test.sqlite");
-  storage = Storage.open(path);
-  seq = 0;
+  temporaryDirectory = mkdtempSync(join(tmpdir(), "iigorbot-commands-"));
+  databasePath = join(temporaryDirectory, "test.sqlite");
+  storage = Storage.open(databasePath);
+
+  sequence = 0;
   offset = undefined;
   time = now;
   menu = undefined;
   menuId = 1000;
   policy = defaultPolicy;
 });
+
 afterEach(() => {
   storage.close();
-  rmSync(folder, { recursive: true, force: true });
+  rmSync(temporaryDirectory, { recursive: true, force: true });
   vi.restoreAllMocks();
 });
+
 function commit(updates: unknown[]) {
   const actions: InlineAction[] = [];
   offset = storage.commitUpdates(
@@ -66,25 +70,26 @@ function commit(updates: unknown[]) {
     time,
     { epoch: 0, recover: false, actions, policy },
   ).last_committed_offset;
-  for (const a of actions) {
-    if (a.kind === "admin_send" || a.kind === "admin_edit") {
-      menu = a;
-      if (a.kind === "admin_send") {
+  for (const action of actions) {
+    if (action.kind === "admin_send" || action.kind === "admin_edit") {
+      menu = action;
+      if (action.kind === "admin_send") {
         menuId++;
-        if (a.token)
-          storage.bindAdminMenu("42", "100", a.token, String(menuId));
+        if (action.token) {
+          storage.bindAdminMenu("42", "100", action.token, String(menuId));
+        }
       }
     }
   }
   return actions;
 }
-function msg(
+function messageUpdate(
   text?: string,
   extra: Record<string, unknown> = {},
   from = owner,
   chatType = "private",
 ) {
-  const id = ++seq;
+  const id = ++sequence;
   return {
     update_id: id,
     message: {
@@ -96,27 +101,18 @@ function msg(
     },
   };
 }
-function cmd(text: string) {
+function runCommand(text: string) {
   return commit([
-    msg(text, {
-      entities: [
-        { type: "bot_command", offset: 0, length: text.split(" ")[0]?.length },
-      ],
+    messageUpdate(text, {
+      entities: [{ type: "bot_command", offset: 0, length: text.split(" ")[0]?.length }],
     }),
   ]);
 }
-function callback(
-  data: string,
-  id = menuId,
-  from = owner,
-  chatId = 100,
-  sender = bot,
-  extra = {},
-) {
+function callback(data: string, id = menuId, from = owner, chatId = 100, sender = bot, extra = {}) {
   return {
-    update_id: ++seq,
+    update_id: ++sequence,
     callback_query: {
-      id: String(seq),
+      id: String(sequence),
       from,
       data,
       message: {
@@ -131,9 +127,10 @@ function callback(
 function data(label: string) {
   const button = menu?.keyboard.inline_keyboard
     .flat()
-    .find((b) => "callback_data" in b && b.text === label);
-  if (!button || !("callback_data" in button))
+    .find((candidate) => "callback_data" in candidate && candidate.text === label);
+  if (!button || !("callback_data" in button)) {
     throw new Error(`missing ${label}`);
+  }
   return button.callback_data;
 }
 function click(label: string) {
@@ -141,7 +138,7 @@ function click(label: string) {
 }
 function connection(enabled = true, can_reply = true) {
   return {
-    update_id: ++seq,
+    update_id: ++sequence,
     business_connection: {
       id: "biz",
       user: owner,
@@ -150,9 +147,9 @@ function connection(enabled = true, can_reply = true) {
     },
   };
 }
-function incoming(text: string, id = ++seq) {
+function incoming(text: string, id = ++sequence) {
   return {
-    update_id: seq,
+    update_id: sequence,
     business_message: {
       message_id: id,
       chat: { id: 200, type: "private" },
@@ -164,17 +161,19 @@ function incoming(text: string, id = ++seq) {
   };
 }
 function chat() {
-  const c = storage.getConversation(ordinary);
-  if (!c) throw new Error("missing ordinary");
-  return c;
+  const conversation = storage.getConversation(ordinary);
+  if (!conversation) {
+    throw new Error("missing ordinary");
+  }
+  return conversation;
 }
 function jobCount() {
-  using db = new Database(path);
-  return db.prepare("SELECT COUNT(*) AS n FROM jobs").get()?.n;
+  using database = new Database(databasePath);
+  return database.prepare("SELECT COUNT(*) AS count FROM jobs").get()?.count;
 }
 
 test("start and settings respond once, owner commands with username, other bot and unknown commands", () => {
-  const update = msg("/start@mock_bot", {
+  const update = messageUpdate("/start@mock_bot", {
     entities: [{ type: "bot_command", offset: 0, length: 15 }],
   });
   expect(commit([update])[0]).toMatchObject({
@@ -184,22 +183,22 @@ test("start and settings respond once, owner commands with username, other bot a
   expect(commit([update])).toEqual([]);
   expect(storage.history(chat().id)).toEqual([]);
   expect(jobCount()).toBe(0);
-  expect(cmd("/settings@another_bot")).toEqual([]);
-  expect(cmd("/unknown")[0]).toMatchObject({
+  expect(runCommand("/settings@another_bot")).toEqual([]);
+  expect(runCommand("/unknown")[0]).toMatchObject({
     text: expect.stringContaining("Неизвестная"),
   });
-  expect(cmd("/settings")[0]).toMatchObject({
+  expect(runCommand("/settings")[0]).toMatchObject({
     text: expect.stringContaining("70%"),
   });
   expect(
-    commit([msg("/clear", {}, peer), msg("/settings", {}, owner, "group")]),
+    commit([messageUpdate("/clear", {}, peer), messageUpdate("/settings", {}, owner, "group")]),
   ).toEqual([]);
   expect(jobCount()).toBe(0);
 });
 test("menu callbacks bind exact message, owner, bot, expiry, one-time token, and UTF-8 size", () => {
-  cmd("/settings");
+  runCommand("/settings");
   const token = data("❤️ Реакции");
-  for (const u of [
+  for (const unauthorizedUpdate of [
     callback(token, menuId + 1),
     callback(token, menuId, peer),
     callback(token, menuId, owner, 200),
@@ -207,8 +206,8 @@ test("menu callbacks bind exact message, owner, bot, expiry, one-time token, and
     callback(token, menuId, owner, 100, bot, { business_connection_id: "biz" }),
     callback("ig:fake:0"),
   ]) {
-    expect(commit([u])).toEqual([
-      { kind: "callback", callbackId: u.callback_query.id, valid: false },
+    expect(commit([unauthorizedUpdate])).toEqual([
+      { kind: "callback", callbackId: unauthorizedUpdate.callback_query.id, valid: false },
     ]);
   }
   const valid = callback(token);
@@ -217,19 +216,15 @@ test("menu callbacks bind exact message, owner, bot, expiry, one-time token, and
     { kind: "admin_edit", text: expect.stringContaining("70%") },
   ]);
   expect(commit([valid])).toEqual([]);
-  expect(commit([callback(token)])).toMatchObject([
-    { kind: "callback", valid: false },
-  ]);
+  expect(commit([callback(token)])).toMatchObject([{ kind: "callback", valid: false }]);
   const stale = data("25%");
   time += 16 * 60000;
-  expect(commit([callback(stale)])).toMatchObject([
-    { kind: "callback", valid: false },
-  ]);
+  expect(commit([callback(stale)])).toMatchObject([{ kind: "callback", valid: false }]);
   expect(storage.getPreferences("42", "100").reactionProbability).toBeNull();
   expect(Buffer.byteLength(token)).toBeLessThanOrEqual(64);
 });
 test("preferences persist, global reaction disable wins and defaults restore", async () => {
-  cmd("/settings");
+  runCommand("/settings");
   click("❤️ Реакции");
   click("25%");
   expect(menu?.text).toContain("25%");
@@ -239,8 +234,8 @@ test("preferences persist, global reaction disable wins and defaults restore", a
     reactionProbability: 0.25,
   });
   storage.close();
-  storage = Storage.open(path);
-  const newMessage = msg("Hello");
+  storage = Storage.open(databasePath);
+  const newMessage = messageUpdate("Hello");
   commit([newMessage]);
   const transport = { setMessageReaction: vi.fn(async () => true) };
   expect(
@@ -263,64 +258,70 @@ test("preferences persist, global reaction disable wins and defaults restore", a
     reactionProbability: null,
   });
   policy = { ...defaultPolicy, reactionsEnabled: false };
-  cmd("/settings");
+  runCommand("/settings");
   click("❤️ Реакции");
   click("Включить");
   expect(menu?.text).toContain("Глобально отключены");
 });
 test("business discovery does not retain denied text, menu grants and forbids prospectively", () => {
   commit([connection(), incoming("private denied")]);
-  const c = storage.getConversation(business);
-  if (!c) throw new Error("missing business");
-  expect(storage.history(c.id)).toEqual([]);
+  const conversation = storage.getConversation(business);
+  if (!conversation) {
+    throw new Error("missing business");
+  }
+  expect(storage.history(conversation.id)).toEqual([]);
   expect(jobCount()).toBe(0);
-  cmd("/settings");
+  runCommand("/settings");
   click("👥 Business-диалоги");
   expect(menu?.text).toContain("только разрешённые");
   click("⛔ Guest");
   click("Разрешить");
   commit([incoming("new allowed")]);
-  expect(storage.history(c.id).map((m) => m.content)).toEqual(["new allowed"]);
-  const job = storage.getJob(storage.history(c.id)[0]?.turn_id ?? "");
+  expect(storage.history(conversation.id).map((inputMessage) => inputMessage.content)).toEqual([
+    "new allowed",
+  ]);
+  const job = storage.getJob(storage.history(conversation.id)[0]?.turn_id ?? "");
   expect(job?.status).toBe("queued");
   click("Запретить");
   expect(storage.getJob(job?.id ?? "")?.status).toBe("cancelled");
   commit([incoming("later denied")]);
-  expect(storage.history(c.id)).toHaveLength(1);
+  expect(storage.history(conversation.id)).toHaveLength(1);
   storage.close();
-  storage = Storage.open(path);
-  expect(storage.getSettings(c.id)?.allow_auto).toBe(false);
+  storage = Storage.open(databasePath);
+  expect(storage.getSettings(conversation.id)?.allow_auto).toBe(false);
 });
 test("business all policy must be explicit and individual denial wins", () => {
   commit([connection(), incoming("not stored")]);
-  cmd("/settings");
+  runCommand("/settings");
   click("👥 Business-диалоги");
   click("Все доступные");
   expect(storage.getPreferences("42", "100").businessAll).toBe(true);
   commit([incoming("all allowed")]);
-  const c = storage.getConversation(business);
-  if (!c) throw new Error("missing");
-  expect(storage.history(c.id)).toHaveLength(1);
+  const conversation = storage.getConversation(business);
+  if (!conversation) {
+    throw new Error("missing");
+  }
+  expect(storage.history(conversation.id)).toHaveLength(1);
   click("✅ Guest");
   click("Запретить");
   commit([incoming("explicit denied")]);
-  expect(storage.history(c.id)).toHaveLength(1);
+  expect(storage.history(conversation.id)).toHaveLength(1);
 });
 test("transcription waits, survives restart, claims one media job, cancel and expiry", () => {
-  cmd("/transcribe");
+  runCommand("/transcribe");
   storage.close();
-  storage = Storage.open(path);
-  const audio = msg(undefined, {
+  storage = Storage.open(databasePath);
+  const audio = messageUpdate(undefined, {
     voice: { file_id: "synthetic-voice", duration: 12 },
   });
   expect(commit([audio])[0]).toMatchObject({
     text: expect.stringContaining("STT ещё не подключён"),
   });
   expect(commit([audio])).toEqual([]);
-  const c = chat();
+  const conversation = chat();
   expect(
     storage.getJob(
-      JSON.stringify([c.id, String(audio.message.message_id), "transcribe"]),
+      JSON.stringify([conversation.id, String(audio.message.message_id), "transcribe"]),
     )?.payload,
   ).toEqual({
     file_id: "synthetic-voice",
@@ -328,12 +329,12 @@ test("transcription waits, survives restart, claims one media job, cancel and ex
     messageId: String(audio.message.message_id),
     duration: 12,
   });
-  cmd("/transcribe");
-  cmd("/cancel");
-  commit([msg(undefined, { audio: { file_id: "cancelled" } })]);
-  cmd("/transcribe");
+  runCommand("/transcribe");
+  runCommand("/cancel");
+  commit([messageUpdate(undefined, { audio: { file_id: "cancelled" } })]);
+  runCommand("/transcribe");
   time += 16 * 60000;
-  commit([msg(undefined, { audio: { file_id: "expired" } })]);
+  commit([messageUpdate(undefined, { audio: { file_id: "expired" } })]);
   expect(jobCount()).toBe(1);
 });
 test("reply transcription accepts owner media, rejects reply from other users", () => {
@@ -343,25 +344,28 @@ test("reply transcription accepts owner media, rejects reply from other users", 
     from: owner,
     audio: { file_id: "synthetic-file", file_size: 100, duration: 9 },
   };
-  commit([msg("/transcribe", { reply_to_message: media })]);
-  expect(
-    storage.getJob(JSON.stringify([chat().id, "555", "transcribe"]))?.payload,
-  ).toMatchObject({ file_id: "synthetic-file", file_size: 100 });
+  commit([messageUpdate("/transcribe", { reply_to_message: media })]);
+  expect(storage.getJob(JSON.stringify([chat().id, "555", "transcribe"]))?.payload).toMatchObject({
+    file_id: "synthetic-file",
+    file_size: 100,
+  });
   commit([
-    msg("/transcribe", {
+    messageUpdate("/transcribe", {
       reply_to_message: { ...media, from: peer, message_id: 556 },
     }),
   ]);
   expect(jobCount()).toBe(1);
 });
 test("clear requires one-time confirmation, scrubs payload/outbox and preserves settings/technical ids", () => {
-  const m = msg("user content");
-  commit([m]);
-  const c = chat();
+  const inputMessage = messageUpdate("user content");
+  commit([inputMessage]);
+  const conversation = chat();
   const job = storage.getJob(
-    JSON.stringify([c.id, String(m.message.message_id)]),
+    JSON.stringify([conversation.id, String(inputMessage.message.message_id)]),
   );
-  if (!job) throw new Error("missing job");
+  if (!job) {
+    throw new Error("missing job");
+  }
   storage.addOutbox({
     id: "out",
     job_id: job.id,
@@ -374,12 +378,12 @@ test("clear requires one-time confirmation, scrubs payload/outbox and preserves 
     sent_at: null,
     generation: job.generation,
   });
-  cmd("/clear");
+  runCommand("/clear");
   const confirm = data("Подтвердить очистку");
-  expect(storage.history(c.id)).toHaveLength(1);
+  expect(storage.history(conversation.id)).toHaveLength(1);
   const pressed = callback(confirm);
   commit([pressed]);
-  expect(storage.history(c.id)).toEqual([]);
+  expect(storage.history(conversation.id)).toEqual([]);
   expect(storage.getJob(job.id)).toMatchObject({
     payload: {},
     status: "cancelled",
@@ -390,12 +394,10 @@ test("clear requires one-time confirmation, scrubs payload/outbox and preserves 
   });
   expect(storage.getConversation(ordinary)?.generation).toBe(1);
   expect(commit([pressed])).toEqual([]);
-  expect(commit([callback(confirm)])).toMatchObject([
-    { kind: "callback", valid: false },
-  ]);
-  commit([m]);
-  expect(storage.history(c.id)).toEqual([]);
-  expect(storage.hasUpdate("42", String(m.update_id))).toBe(true);
+  expect(commit([callback(confirm)])).toMatchObject([{ kind: "callback", valid: false }]);
+  commit([inputMessage]);
+  expect(storage.history(conversation.id)).toEqual([]);
+  expect(storage.hasUpdate("42", String(inputMessage.update_id))).toBe(true);
 });
 test("clear all removes inline correlation even without an Inline conversation; other bot unaffected", () => {
   const other = storage.createConversation({ ...ordinary, bot_id: "43" }, time);
@@ -408,39 +410,36 @@ test("clear all removes inline correlation even without an Inline conversation; 
     created_at: time,
     turn_id: "t",
   });
-  const id = ++seq;
+  const id = ++sequence;
   commit([
     {
       update_id: id,
       inline_query: { id: "q", from: owner, query: "secret query" },
     },
   ]);
-  cmd("/settings");
+  runCommand("/settings");
   click("🧠 Память");
   click("Вся память");
   click("Подтвердить очистку");
-  using db = new Database(path);
+  using database = new Database(databasePath);
   expect(
-    db
-      .prepare("SELECT COUNT(*) AS n FROM inline_queries WHERE bot_id='42'")
-      .get()?.n,
+    database.prepare("SELECT COUNT(*) AS count FROM inline_queries WHERE bot_id='42'").get()?.count,
   ).toBe(0);
   expect(storage.history(other.id)[0]?.content).toBe("other");
-  expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe(
-    "ok",
-  );
-  expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(database.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
+  expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 test("probability sample is fixed and stable at 70%, with endpoints and invalid values", () => {
-  const ids = Array.from({ length: 10000 }, (_, i) => [
+  const ids = Array.from({ length: 10000 }, (_, index) => [
     "42",
     "ordinary",
     "",
     "fixed-conversation",
-    String(i),
+    String(index),
     "0",
   ]);
   const count = ids.filter((id) => probabilityAllows(id, 0.7)).length;
+  expect(count).toBe(6962);
   expect(count).toBeGreaterThan(6800);
   expect(count).toBeLessThan(7200);
   expect(ids.every((id) => probabilityAllows(id, 1))).toBe(true);
@@ -449,15 +448,13 @@ test("probability sample is fixed and stable at 70%, with endpoints and invalid 
   expect(probabilityAllows(ids[0] ?? [], 1.1)).toBe(false);
 });
 test("decision persisted across restart and generation invalidation", () => {
-  const m = msg("hello");
-  commit([m]);
-  const id = String(m.message.message_id);
+  const inputMessage = messageUpdate("hello");
+  commit([inputMessage]);
+  const id = String(inputMessage.message.message_id);
   const result = storage.reactionDecision(ordinary, id, 0, 0.7);
   storage.close();
-  storage = Storage.open(path);
-  expect(storage.reactionDecision(ordinary, id, 0, result ? 0.01 : 1)).toBe(
-    result,
-  );
+  storage = Storage.open(databasePath);
+  expect(storage.reactionDecision(ordinary, id, 0, result ? 0.01 : 1)).toBe(result);
   storage.clearHistory(chat().id, time);
   expect(storage.reactionDecision(ordinary, id, 0, 1)).toBe(false);
 });
@@ -465,18 +462,17 @@ test("gateway sends menu after commit, binds the actual returned message and edi
   const controller = new AbortController();
   let calls = 0;
   let actionData = "";
-  const send = vi.fn(
-    async (_id: string, _text: string, keyboard: AdminResponse["keyboard"]) => {
-      expect(storage.getCursor("42")?.last_committed_offset).toBe("2");
-      const button = keyboard.inline_keyboard
-        .flat()
-        .find((b) => b.text === "❤️ Реакции");
-      if (!button || !("callback_data" in button))
-        throw new Error("missing callback");
-      actionData = button.callback_data;
-      return { message_id: 700, chat: { id: 100, type: "private" } };
-    },
-  );
+  const send = vi.fn(async (_id: string, _text: string, keyboard: AdminResponse["keyboard"]) => {
+    expect(storage.getCursor("42")?.last_committed_offset).toBe("2");
+    const button = keyboard.inline_keyboard
+      .flat()
+      .find((candidate) => candidate.text === "❤️ Реакции");
+    if (!button || !("callback_data" in button)) {
+      throw new Error("missing callback");
+    }
+    actionData = button.callback_data;
+    return { message_id: 700, chat: { id: 100, type: "private" } };
+  });
   const edit = vi.fn(async () => true);
   const ack = vi.fn(async () => true);
   await new TelegramGateway({
@@ -487,8 +483,12 @@ test("gateway sends menu after commit, binds the actual returned message and edi
       getMe: async () => bot,
       getUpdates: async () => {
         calls++;
-        if (calls === 1) return [msg("/settings")];
-        if (calls === 2) return [callback(actionData, 700)];
+        if (calls === 1) {
+          return [messageUpdate("/settings")];
+        }
+        if (calls === 2) {
+          return [callback(actionData, 700)];
+        }
         controller.abort();
         return [];
       },
@@ -509,9 +509,9 @@ test("admin transport uses ordinary chat id and keyboard, edit not modified is s
       result: { message_id: 1, chat: { id: 100, type: "private" } },
     }),
   );
-  const t = createTelegramTransport("42:synthetic", fake);
+  const transport = createTelegramTransport("42:synthetic", fake);
   const signal = new AbortController().signal;
-  await t.sendAdminMessage("100", "text", { inline_keyboard: [] }, signal);
+  await transport.sendAdminMessage("100", "text", { inline_keyboard: [] }, signal);
   fake.mockResolvedValueOnce(
     Response.json({
       ok: false,
@@ -519,9 +519,9 @@ test("admin transport uses ordinary chat id and keyboard, edit not modified is s
       description: "Bad Request: message is not modified",
     }),
   );
-  expect(
-    await t.editAdminMessage("100", 1, "text", { inline_keyboard: [] }, signal),
-  ).toBe(true);
+  expect(await transport.editAdminMessage("100", 1, "text", { inline_keyboard: [] }, signal)).toBe(
+    true,
+  );
   expect(fake).toHaveBeenCalledTimes(2);
 });
 
@@ -531,45 +531,49 @@ test("tool permissions cannot override global disable or silently grant Business
     tools: { tavily: true, wikipedia: false, deepl: false },
   };
   commit([connection(), incoming("denied")]);
-  cmd("/settings");
+  runCommand("/settings");
   click("👥 Business-диалоги");
   click("⛔ Guest");
   click("Инструменты");
   click("wikipedia: недоступен");
   expect(
-    menu?.keyboard.inline_keyboard
-      .flat()
-      .some((button) => button.text === "wikipedia: недоступен"),
+    menu?.keyboard.inline_keyboard.flat().some((button) => button.text === "wikipedia: недоступен"),
   ).toBe(true);
   click("tavily: вкл");
-  const c = storage.getConversation(business);
-  if (!c) throw new Error("missing business");
-  expect(storage.getSettings(c.id)?.tool_policy.tavily).toBe(false);
+  const conversation = storage.getConversation(business);
+  if (!conversation) {
+    throw new Error("missing business");
+  }
+  expect(storage.getSettings(conversation.id)?.tool_policy.tavily).toBe(false);
   commit([incoming("still denied")]);
-  expect(storage.history(c.id)).toEqual([]);
-  cmd("/settings");
+  expect(storage.history(conversation.id)).toEqual([]);
+  runCommand("/settings");
   click("👥 Business-диалоги");
   click("Все доступные");
   commit([incoming("allowed by policy")]);
-  expect(storage.history(c.id)).toHaveLength(1);
+  expect(storage.history(conversation.id)).toHaveLength(1);
   click("Только разрешённые");
   commit([incoming("denied by policy again")]);
-  expect(storage.history(c.id)).toHaveLength(1);
+  expect(storage.history(conversation.id)).toHaveLength(1);
 });
 test("clear Business preserves sent status, scrubs completed output and leaves Ordinary intact", () => {
   commit([connection(), incoming("initial denied")]);
-  cmd("/settings");
+  runCommand("/settings");
   click("👥 Business-диалоги");
   click("⛔ Guest");
   click("Разрешить");
-  commit([incoming("business content"), msg("ordinary content")]);
-  const c = storage.getConversation(business);
-  if (!c) throw new Error("missing business");
-  const j = storage.getJob(storage.history(c.id)[0]?.turn_id ?? "");
-  if (!j) throw new Error("missing business job");
+  commit([incoming("business content"), messageUpdate("ordinary content")]);
+  const conversation = storage.getConversation(business);
+  if (!conversation) {
+    throw new Error("missing business");
+  }
+  const job = storage.getJob(storage.history(conversation.id)[0]?.turn_id ?? "");
+  if (!job) {
+    throw new Error("missing business job");
+  }
   storage.addOutbox({
     id: "sent",
-    job_id: j.id,
+    job_id: job.id,
     part: 0,
     destination: business,
     content: "old AI",
@@ -577,60 +581,58 @@ test("clear Business preserves sent status, scrubs completed output and leaves O
     attempts: 1,
     telegram_message_id: "123",
     sent_at: time,
-    generation: j.generation,
+    generation: job.generation,
   });
   click("Очистить память");
   click("Подтвердить очистку");
-  expect(storage.getOutbox(j.id)[0]).toMatchObject({
+  expect(storage.getOutbox(job.id)[0]).toMatchObject({
     state: "sent",
     content: "",
     telegram_message_id: "123",
   });
-  expect(storage.history(c.id)).toEqual([]);
-  expect(storage.getSettings(c.id)?.allow_auto).toBe(true);
+  expect(storage.history(conversation.id)).toEqual([]);
+  expect(storage.getSettings(conversation.id)?.allow_auto).toBe(true);
   expect(storage.history(chat().id)[0]?.content).toBe("ordinary content");
 });
 test("cleared inline query cannot be recreated by replay with another update identifier", () => {
-  const q = { id: "unique", from: owner, query: "sensitive" };
-  commit([{ update_id: ++seq, inline_query: q }]);
-  cmd("/settings");
+  const inlineQuery = { id: "unique", from: owner, query: "sensitive" };
+  commit([{ update_id: ++sequence, inline_query: inlineQuery }]);
+  runCommand("/settings");
   click("🧠 Память");
   click("Inline");
   click("Подтвердить очистку");
-  const actions = commit([{ update_id: ++seq, inline_query: q }]);
+  const actions = commit([{ update_id: ++sequence, inline_query: inlineQuery }]);
   expect(actions).toEqual([{ kind: "answer", queryId: "unique" }]);
-  using db = new Database(path);
-  expect(db.prepare("SELECT COUNT(*) AS n FROM inline_queries").get()?.n).toBe(
-    0,
-  );
+  using database = new Database(databasePath);
+  expect(database.prepare("SELECT COUNT(*) AS count FROM inline_queries").get()?.count).toBe(0);
 });
 test("clear transaction rolls back generation, messages and callback token when SQL fails", () => {
-  commit([msg("retain on failure")]);
-  const c = chat();
-  cmd("/clear");
+  commit([messageUpdate("retain on failure")]);
+  const conversation = chat();
+  runCommand("/clear");
   const confirmation = callback(data("Подтвердить очистку"));
   {
-    using db = new Database(path);
-    db.exec(
+    using database = new Database(databasePath);
+    database.exec(
       "CREATE TRIGGER fail_clear BEFORE DELETE ON messages BEGIN SELECT RAISE(ABORT,'synthetic'); END;",
     );
   }
-  expect(() => commit([confirmation])).toThrow();
+  expect(() => commit([confirmation])).toThrow("synthetic");
   expect(storage.getConversation(ordinary)?.generation).toBe(0);
-  expect(storage.history(c.id)[0]?.content).toBe("retain on failure");
+  expect(storage.history(conversation.id)[0]?.content).toBe("retain on failure");
   {
-    using db = new Database(path);
-    db.exec("DROP TRIGGER fail_clear");
+    using database = new Database(databasePath);
+    database.exec("DROP TRIGGER fail_clear");
   }
   expect(commit([confirmation])).toMatchObject([
     { kind: "callback", valid: true },
     { kind: "admin_edit", text: expect.stringContaining("очищена") },
   ]);
-  expect(storage.history(c.id)).toEqual([]);
+  expect(storage.history(conversation.id)).toEqual([]);
 });
 test("uncertain reaction outcome never retries", async () => {
-  const m = msg("reaction");
-  commit([m]);
+  const inputMessage = messageUpdate("reaction");
+  commit([inputMessage]);
   const transport = {
     setMessageReaction: vi.fn(async () => {
       throw new Error("uncertain");
@@ -644,7 +646,7 @@ test("uncertain reaction outcome never retries", async () => {
       { reactionsEnabled: true, reactionProbability: 1 },
       "100",
       ordinary,
-      String(m.message.message_id),
+      String(inputMessage.message.message_id),
       0,
       "🔥",
       signal,
@@ -655,24 +657,33 @@ test("uncertain reaction outcome never retries", async () => {
 });
 
 test("v3 migration preserves existing conversation, settings and cursor", () => {
-  const oldPath = join(folder, "v3.sqlite");
+  const oldPath = join(temporaryDirectory, "v3.sqlite");
   {
-    using db = new Database(oldPath);
-    migrate(db, migrations.slice(0, 3));
-    db.prepare(
-      "INSERT INTO conversations(id,bot_id,mode,connection_id,scope_id,updated_at) VALUES(?,?,?,?,?,?)",
-    ).run("existing", "42", "ordinary", "", "100", now);
-    db.prepare("INSERT INTO chat_settings VALUES(?,?,?,?,?,?)").run(
-      "existing",
-      1,
-      '{"tavily":false,"wikipedia":false,"deepl":false}',
-      0,
-      "{}",
-      "{}",
-    );
-    db.prepare(
-      "INSERT INTO polling_cursor(bot_id,last_committed_offset,updated_at,epoch) VALUES(?,?,?,?)",
-    ).run("42", "13", now, 0);
+    using database = new Database(oldPath);
+    migrate(database, migrations.slice(0, 3));
+    database
+      .prepare(
+        `
+      INSERT INTO conversations(id, bot_id, mode, connection_id, scope_id, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `,
+      )
+      .run("existing", "42", "ordinary", "", "100", now);
+    database
+      .prepare(`
+      INSERT INTO chat_settings (conversation_id, allow_auto, tool_policy,
+        owner_pause, style, retention)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `)
+      .run("existing", 1, '{"tavily":false,"wikipedia":false,"deepl":false}', 0, "{}", "{}");
+    database
+      .prepare(
+        `
+      INSERT INTO polling_cursor(bot_id, last_committed_offset, updated_at, epoch)
+      VALUES (?, ?, ?, ?)
+    `,
+      )
+      .run("42", "13", now, 0);
   }
   const upgraded = Storage.open(oldPath);
   try {
@@ -683,9 +694,294 @@ test("v3 migration preserves existing conversation, settings and cursor", () => 
   } finally {
     upgraded.close();
   }
-  using db = new Database(oldPath);
-  expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe(
-    "ok",
+  using database = new Database(oldPath);
+  expect(database.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
+  expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
+test("a failed batch rolls back the preference, menu, registration and cursor together", () => {
+  runCommand("/settings");
+  click("❤️ Реакции");
+
+  const change = callback(data("25%"));
+  const next = messageUpdate("second update");
+  const batch = normalizeBatch([change, next], "42", "100", time, "mock_bot");
+  const actions: InlineAction[] = [];
+  const previous = storage.getCursor("42");
+
+  using database = new Database(databasePath);
+  database.exec(`
+    CREATE TRIGGER fail_after_preference BEFORE INSERT ON processed_updates
+    WHEN EXISTS (SELECT 1 FROM bot_preferences WHERE reaction_probability=0.25)
+    BEGIN SELECT RAISE(ABORT,'after preference change'); END;
+  `);
+
+  expect(() =>
+    storage.commitUpdates("42", offset, batch, time, { epoch: 0, recover: false, actions, policy }),
+  ).toThrow("after preference change");
+
+  expect(actions).toEqual([]);
+  expect(storage.getCursor("42")).toEqual(previous);
+  expect(storage.hasUpdate("42", String(change.update_id))).toBe(false);
+  expect(storage.getPreferences("42", "100").reactionProbability).toBeNull();
+
+  database.exec("DROP TRIGGER fail_after_preference");
+  commit([change, next]);
+
+  expect(storage.getPreferences("42", "100").reactionProbability).toBe(0.25);
+});
+
+function reactionAttempt() {
+  const incoming = messageUpdate("reaction");
+  commit([incoming]);
+
+  const messageId = String(incoming.message.message_id);
+  const transport = { setMessageReaction: vi.fn(async () => true) };
+  const signal = new AbortController().signal;
+
+  function attempt(reactionProbability: number, reactionsEnabled = true) {
+    return reactToOrdinaryMessage(
+      storage,
+      transport,
+      { reactionsEnabled, reactionProbability },
+      "100",
+      ordinary,
+      messageId,
+      0,
+      "🔥",
+      signal,
+    );
+  }
+
+  return { attempt, transport, messageId, incoming };
+}
+
+test("0% persists a refusal across restart and a later 100% setting", async () => {
+  runCommand("/settings");
+  click("❤️ Реакции");
+  click("0%");
+  const { attempt, transport } = reactionAttempt();
+
+  expect(await attempt(1)).toBe(false);
+
+  storage.close();
+  storage = Storage.open(databasePath);
+  click("100%");
+
+  expect(storage.getPreferences("42", "100").reactionProbability).toBe(1);
+  expect(await attempt(1)).toBe(false);
+  expect(transport.setMessageReaction).not.toHaveBeenCalled();
+
+  using database = new Database(databasePath);
+  expect(database.prepare("SELECT allowed FROM reaction_decisions").all()).toEqual([
+    { allowed: 0 },
+  ]);
+  expect(database.prepare("SELECT job_id FROM reaction_claims").all()).toEqual([]);
+
+  const fresh = reactionAttempt();
+  expect(await fresh.attempt(1)).toBe(true);
+  expect(await fresh.attempt(1)).toBe(false);
+  expect(fresh.transport.setMessageReaction).toHaveBeenCalledOnce();
+});
+
+test("current zero probability blocks an earlier positive decision without claiming it", async () => {
+  const { attempt, messageId, transport } = reactionAttempt();
+  expect(storage.reactionDecision(ordinary, messageId, 0, 1)).toBe(true);
+
+  expect(await attempt(0)).toBe(false);
+  expect(transport.setMessageReaction).not.toHaveBeenCalled();
+
+  using database = new Database(databasePath);
+  expect(database.prepare("SELECT allowed FROM reaction_decisions").all()).toEqual([
+    { allowed: 1 },
+  ]);
+  expect(database.prepare("SELECT job_id FROM reaction_claims").all()).toEqual([]);
+});
+
+test.each([NaN, Infinity, -Infinity, -0.01, 1.01])(
+  "invalid probability %s creates no decision or claim",
+  async (probability) => {
+    const { attempt, messageId, transport } = reactionAttempt();
+
+    expect(await attempt(probability)).toBe(false);
+    expect(storage.reactionDecision(ordinary, messageId, 0, probability)).toBe(false);
+    expect(transport.setMessageReaction).not.toHaveBeenCalled();
+
+    using database = new Database(databasePath);
+    expect(database.prepare("SELECT allowed FROM reaction_decisions").all()).toEqual([]);
+    expect(database.prepare("SELECT job_id FROM reaction_claims").all()).toEqual([]);
+  },
+);
+
+test("global and user switches block a saved approval without reserving a send", async () => {
+  const { attempt, messageId, transport } = reactionAttempt();
+  expect(storage.reactionDecision(ordinary, messageId, 0, 1)).toBe(true);
+
+  expect(await attempt(1, false)).toBe(false);
+
+  runCommand("/settings");
+  click("❤️ Реакции");
+  click("Отключить");
+
+  expect(await attempt(1)).toBe(false);
+  expect(transport.setMessageReaction).not.toHaveBeenCalled();
+
+  using database = new Database(databasePath);
+  expect(database.prepare("SELECT job_id FROM reaction_claims").all()).toEqual([]);
+});
+
+test("duplicate delivery reuses one decision and one claim after restart", async () => {
+  const { attempt, transport, incoming } = reactionAttempt();
+
+  expect(await attempt(1)).toBe(true);
+  storage.close();
+  storage = Storage.open(databasePath);
+
+  commit([incoming]);
+  commit([{ ...incoming, update_id: ++sequence }]);
+
+  expect(await attempt(1)).toBe(false);
+  expect(transport.setMessageReaction).toHaveBeenCalledOnce();
+
+  using database = new Database(databasePath);
+  expect(database.prepare("SELECT allowed FROM reaction_decisions").all()).toEqual([
+    { allowed: 1 },
+  ]);
+  expect(database.prepare("SELECT job_id FROM reaction_claims").all()).toHaveLength(1);
+});
+
+test.each(["cancelled", "sent", "uncertain", "dead"])(
+  "a %s job cannot resume or get a new decision",
+  async (status) => {
+    const approved = reactionAttempt();
+    const undecided = reactionAttempt();
+    expect(storage.reactionDecision(ordinary, approved.messageId, 0, 1)).toBe(true);
+
+    using database = new Database(databasePath);
+    database.prepare("UPDATE jobs SET status=?").run(status);
+
+    expect(await approved.attempt(1, false)).toBe(false);
+    expect(await approved.attempt(1)).toBe(false);
+    expect(await undecided.attempt(1)).toBe(false);
+    expect(database.prepare("SELECT allowed FROM reaction_decisions").all()).toEqual([
+      { allowed: 1 },
+    ]);
+    expect(database.prepare("SELECT job_id FROM reaction_claims").all()).toEqual([]);
+  },
+);
+
+test("clearing memory invalidates an approval before the public send", async () => {
+  const { attempt, messageId, transport } = reactionAttempt();
+  expect(storage.reactionDecision(ordinary, messageId, 0, 1)).toBe(true);
+
+  storage.clearHistory(chat().id, time);
+
+  expect(await attempt(1)).toBe(false);
+  expect(transport.setMessageReaction).not.toHaveBeenCalled();
+});
+
+test("closing settings invalidates the previous keyboard and replaying the command cannot reopen it", () => {
+  const command = messageUpdate("/settings");
+  commit([command]);
+  const previousButton = data("❤️ Реакции");
+
+  click("Закрыть");
+
+  expect(menu?.text).toBe("Меню закрыто.");
+  expect(menu?.keyboard.inline_keyboard).toEqual([]);
+  expect(commit([callback(previousButton)])).toEqual([
+    { kind: "callback", callbackId: String(sequence), valid: false },
+  ]);
+  expect(commit([{ ...command, update_id: ++sequence }])).toEqual([]);
+});
+
+test("changing Inline tools keeps the Ordinary tool policy independent", () => {
+  policy = { ...defaultPolicy, tools: { ...defaultPolicy.tools, tavily: true } };
+  runCommand("/settings");
+
+  click("🛠 Инструменты");
+  click("Inline");
+  click("tavily: вкл");
+
+  const inline = storage.getConversation({ ...ordinary, mode: "inline" });
+  if (!inline) {
+    throw new Error("Missing Inline conversation");
+  }
+
+  expect(storage.getSettings(inline.id)?.tool_policy.tavily).toBe(false);
+  expect(storage.getSettings(chat().id)).toBeUndefined();
+
+  runCommand("/settings");
+  click("🛠 Инструменты");
+  click("Обычный бот");
+
+  expect(data("tavily: вкл")).toBeTruthy();
+});
+
+test("Business pagination shows each owned dialogue once and restores the first page", () => {
+  commit([connection()]);
+  for (let peerId = 201; peerId <= 207; peerId++) {
+    const update = incoming("private");
+    update.business_message.from = { ...peer, id: peerId, first_name: `Guest ${peerId}` };
+    update.business_message.chat.id = peerId;
+    commit([update]);
+  }
+
+  runCommand("/settings");
+  click("👥 Business-диалоги");
+
+  const labels = () =>
+    menu?.keyboard.inline_keyboard
+      .flat()
+      .map((button) => button.text)
+      .filter((label) => label.startsWith("⛔")) ?? [];
+  const firstPage = labels();
+  expect(firstPage).toHaveLength(6);
+
+  click("Следующая");
+  expect(labels()).toHaveLength(1);
+  expect(new Set([...firstPage, ...labels()]).size).toBe(7);
+
+  click("Предыдущая");
+  expect(labels()).toEqual(firstPage);
+});
+
+test.each([
+  "business_connection",
+  "deleted_business_messages",
+  "chosen_inline_result",
+  "callback_query",
+])("malformed %s updates are recorded without jobs or actions", (type) => {
+  const update = { update_id: ++sequence, [type]: {} };
+  const batch = normalizeBatch([update], "42", "100", time, "mock_bot");
+
+  expect(batch[0]?.update.disposition).toBe("invalid");
+  expect(commit([update])).toEqual([]);
+  expect(storage.hasUpdate("42", String(sequence))).toBe(true);
+  expect(jobCount()).toBe(0);
+});
+
+test("a Business message without a connection cannot enter ordinary memory", () => {
+  const update = incoming("private");
+  const { business_connection_id, ...message } = update.business_message;
+  expect(business_connection_id).toBe("biz");
+
+  const batch = normalizeBatch(
+    [{ update_id: sequence, business_message: message }],
+    "42",
+    "100",
+    time,
   );
-  expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(batch[0]?.update.disposition).toBe("invalid");
+  expect(batch[0]?.incoming).toBeUndefined();
+});
+
+test("an invalid command entity length cannot open a menu or reach AI", () => {
+  const update = messageUpdate("/settings", {
+    entities: [{ type: "bot_command", offset: 0, length: 3 }],
+  });
+
+  expect(commit([update])).toEqual([]);
+  expect(jobCount()).toBe(0);
+  expect(storage.getConversation(ordinary)).toBeUndefined();
 });

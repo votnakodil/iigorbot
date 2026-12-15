@@ -24,25 +24,22 @@ export async function runApplication(
   try {
     config = loadConfig(environment);
   } catch (error) {
-    if (!(error instanceof ConfigurationError)) throw error;
+    if (!(error instanceof ConfigurationError)) {
+      throw error;
+    }
     report(error.message);
     return 1;
   }
   let storage: Storage;
   try {
-    storage = Storage.open(
-      config.storage.sqlitePath,
-      config.conversation.maxInteractions,
-    );
+    storage = Storage.open(config.storage.sqlitePath, config.conversation.maxInteractions);
   } catch {
     report("Unable to initialize or close SQLite storage");
     return 1;
   }
   const controller = new AbortController();
   const stop = () => controller.abort();
-  const shutdown = signal
-    ? AbortSignal.any([signal, controller.signal])
-    : controller.signal;
+  const shutdown = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
   let status = 0;
@@ -50,7 +47,7 @@ export async function runApplication(
     log("iigorbot initialized");
     // Stage 02.1 intentionally has no live polling entry point.
     // A transport must be supplied explicitly by the caller.
-    if (transportFactory)
+    if (transportFactory) {
       await new TelegramGateway({
         storage,
         transport: transportFactory(config.telegram.botToken),
@@ -67,13 +64,10 @@ export async function runApplication(
         },
         log,
       }).run(shutdown);
+    }
   } catch (error) {
     // The gateway emits only its own safe error codes.
-    report(
-      error instanceof TelegramFailure
-        ? error.message
-        : "Unable to run Telegram gateway",
-    );
+    report(error instanceof TelegramFailure ? error.message : "Unable to run Telegram gateway");
     status = 1;
   } finally {
     process.off("SIGINT", stop);

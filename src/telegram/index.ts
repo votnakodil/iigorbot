@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z as zod } from "zod";
 import type { Storage } from "../storage/index.ts";
 import { request, TelegramFailure, type TelegramTransport } from "./api.ts";
 import { type AdminPolicy, defaultPolicy } from "./commands.ts";
@@ -28,7 +28,9 @@ export class TelegramGateway {
   }
 
   async run(signal: AbortSignal) {
-    if (this.#active) throw new TelegramFailure("poller already active");
+    if (this.#active) {
+      throw new TelegramFailure("poller already active");
+    }
     this.#active = true;
     const {
       storage,
@@ -40,38 +42,36 @@ export class TelegramGateway {
     } = this.dependencies;
     let activeBot: string | undefined;
     try {
-      const me = botIdentity.safeParse(
-        await request(() => transport.getMe(signal), signal, log),
-      );
-      if (!me.success) throw new TelegramFailure("invalid getMe");
+      const me = botIdentity.safeParse(await request(() => transport.getMe(signal), signal, log));
+      if (!me.success) {
+        throw new TelegramFailure("invalid getMe");
+      }
       const botId = String(me.data.id);
-      if (activeBots.has(botId))
+      if (activeBots.has(botId)) {
         throw new TelegramFailure("poller already active");
+      }
       activeBots.add(botId);
       activeBot = botId;
       log("telegram polling initialized");
       while (!signal.aborted) {
         const cursor = storage.getCursor(botId);
         const time = now();
-        if (cursor && time < cursor.updated_at)
+        if (cursor && time < cursor.updated_at) {
           throw new TelegramFailure("clock moved backwards");
-        let recover =
-          cursor !== undefined && time - cursor.updated_at >= recoveryAge;
-        const offset =
-          cursor && !recover ? Number(cursor.last_committed_offset) : undefined;
-        if (
-          offset !== undefined &&
-          (!Number.isSafeInteger(offset) || offset < 0)
-        )
+        }
+        let recover = cursor !== undefined && time - cursor.updated_at >= recoveryAge;
+        const offset = cursor && !recover ? Number(cursor.last_committed_offset) : undefined;
+        if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) {
           throw new TelegramFailure("invalid polling offset");
+        }
         // Recompute offset before every retry: a prolonged failure may cross the recovery boundary.
         const raw = await request(
           () => {
             const fresh = now();
-            if (cursor && fresh < cursor.updated_at)
+            if (cursor && fresh < cursor.updated_at) {
               throw new TelegramFailure("clock moved backwards");
-            recover =
-              cursor !== undefined && fresh - cursor.updated_at >= recoveryAge;
+            }
+            recover = cursor !== undefined && fresh - cursor.updated_at >= recoveryAge;
             return transport.getUpdates(
               {
                 timeout: 30,
@@ -85,34 +85,32 @@ export class TelegramGateway {
           signal,
           log,
         );
-        if (signal.aborted) break;
+        if (signal.aborted) {
+          break;
+        }
         const receivedAt = now();
-        const batch = normalizeBatch(
-          raw,
-          botId,
-          ownerId,
-          receivedAt,
-          me.data.username,
-        );
-        if (batch.length === 0) continue;
+        const batch = normalizeBatch(raw, botId, ownerId, receivedAt, me.data.username);
+        if (batch.length === 0) {
+          continue;
+        }
         // Whether the successful call omitted its offset must be determined at request time.
         const actions: InlineAction[] = [];
-        storage.commitUpdates(
-          botId,
-          cursor?.last_committed_offset,
-          batch,
-          receivedAt,
-          { epoch: cursor?.epoch ?? 0, recover, actions, policy },
-        );
+        storage.commitUpdates(botId, cursor?.last_committed_offset, batch, receivedAt, {
+          epoch: cursor?.epoch ?? 0,
+          recover,
+          actions,
+          policy,
+        });
         for (const action of actions) {
-          if (signal.aborted) break;
+          if (signal.aborted) {
+            break;
+          }
           try {
-            const actionSignal = AbortSignal.any([
-              signal,
-              AbortSignal.timeout(10000),
-            ]);
+            const actionSignal = AbortSignal.any([signal, AbortSignal.timeout(10000)]);
             if (action.kind === "admin_send" || action.kind === "admin_edit") {
-              if (action.ownerId !== ownerId) continue;
+              if (action.ownerId !== ownerId) {
+                continue;
+              }
               if (action.kind === "admin_send") {
                 const response = await transport.sendAdminMessage?.(
                   ownerId,
@@ -120,24 +118,21 @@ export class TelegramGateway {
                   action.keyboard,
                   actionSignal,
                 );
-                const message = z
+                const message = zod
                   .object({
-                    message_id: z.int().positive(),
-                    chat: z.object({ id: z.int(), type: z.literal("private") }),
+                    message_id: zod.int().positive(),
+                    chat: zod.object({ id: zod.int(), type: zod.literal("private") }),
                   })
                   .safeParse(response);
-                if (
-                  action.token &&
-                  message.success &&
-                  String(message.data.chat.id) === ownerId
-                )
+                if (action.token && message.success && String(message.data.chat.id) === ownerId) {
                   storage.bindAdminMenu(
                     botId,
                     ownerId,
                     action.token,
                     String(message.data.message_id),
                   );
-              } else if (action.messageId)
+                }
+              } else if (action.messageId) {
                 await transport.editAdminMessage?.(
                   ownerId,
                   Number(action.messageId),
@@ -145,6 +140,7 @@ export class TelegramGateway {
                   action.keyboard,
                   actionSignal,
                 );
+              }
             } else if (action.kind === "answer") {
               await transport.answerInlineQuery?.(
                 action.queryId,
@@ -172,11 +168,9 @@ export class TelegramGateway {
                   : [],
                 actionSignal,
               );
-            } else if (action.kind === "callback")
-              await transport.answerCallbackQuery?.(
-                action.callbackId,
-                actionSignal,
-              );
+            } else if (action.kind === "callback") {
+              await transport.answerCallbackQuery?.(action.callbackId, actionSignal);
+            }
           } catch {
             log("telegram inline action failed or expired");
           }
@@ -184,12 +178,15 @@ export class TelegramGateway {
         log(`telegram updates committed count=${batch.length}`);
       }
     } catch (error) {
-      if (!signal.aborted)
+      if (!signal.aborted) {
         throw error instanceof TelegramFailure
           ? error
           : new TelegramFailure("invalid update or storage failure");
+      }
     } finally {
-      if (activeBot !== undefined) activeBots.delete(activeBot);
+      if (activeBot !== undefined) {
+        activeBots.delete(activeBot);
+      }
       this.#active = false;
       log("telegram polling stopped");
     }

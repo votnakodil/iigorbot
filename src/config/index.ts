@@ -1,46 +1,33 @@
-import { z } from "zod";
+import { z as zod } from "zod";
 
-const nonEmpty = z.string().trim().min(1);
-const optionalKey = z
+const nonEmpty = zod.string().trim().min(1);
+const optionalKey = zod
   .string()
   .trim()
   .transform((value) => value || undefined)
   .optional();
-const enabled = z.stringbool({
+const enabled = zod.stringbool({
   truthy: ["true"],
   falsy: ["false"],
   case: "sensitive",
 });
-const httpUrl = nonEmpty
-  .pipe(z.url({ protocol: /^https?$/ }))
-  .refine((value) => {
-    const url = URL.parse(value);
-    return (
-      url !== null &&
-      /^https?:\/\//i.test(value) &&
-      !url.username &&
-      !url.password
-    );
-  });
+const httpUrl = nonEmpty.pipe(zod.url({ protocol: /^https?$/ })).refine((value) => {
+  const url = URL.parse(value);
+  return url !== null && /^https?:\/\//i.test(value) && !url.username && !url.password;
+});
 
 function integer(min: number, max: number) {
-  return z
-    .string()
-    .regex(/^\d+$/)
-    .transform(Number)
-    .pipe(z.int().min(min).max(max));
+  return zod.string().regex(/^\d+$/).transform(Number).pipe(zod.int().min(min).max(max));
 }
 
-const environmentSchema = z
+const environmentSchema = zod
   .object({
-    NODE_ENV: z
-      .enum(["development", "test", "production"])
-      .default("development"),
-    LOG_LEVEL: z
+    NODE_ENV: zod.enum(["development", "test", "production"]).default("development"),
+    LOG_LEVEL: zod
       .enum(["trace", "debug", "info", "warn", "error", "fatal", "silent"])
       .default("info"),
-    TELEGRAM_BOT_TOKEN: z.string().regex(/^[1-9]\d*:[A-Za-z0-9_-]+$/),
-    TELEGRAM_OWNER_USER_ID: z.string().regex(/^[1-9]\d*$/),
+    TELEGRAM_BOT_TOKEN: zod.string().regex(/^[1-9]\d*:[A-Za-z0-9_-]+$/),
+    TELEGRAM_OWNER_USER_ID: zod.string().regex(/^[1-9]\d*$/),
     SQLITE_PATH: nonEmpty.default("./data/iigorbot.sqlite"),
     AI_API_URL: httpUrl,
     AI_MODEL_ID: nonEmpty,
@@ -58,11 +45,11 @@ const environmentSchema = z
     CONVERSATION_MERGE_WINDOW_MS: integer(1, 60000).default(1000),
     CONVERSATION_MERGE_MAX_WAIT_MS: integer(1, 60000).default(5000),
     CONVERSATION_REACTIONS_ENABLED: enabled.default(true),
-    CONVERSATION_REACTION_PROBABILITY: z
+    CONVERSATION_REACTION_PROBABILITY: zod
       .string()
       .regex(/^(?:0(?:\.\d+)?|1(?:\.0+)?)$/)
       .transform(Number)
-      .pipe(z.number().min(0).max(1))
+      .pipe(zod.number().min(0).max(1))
       .default(0.7),
     CONVERSATION_MAX_HEAVY_OPERATIONS: integer(1, 32).default(1),
   })
@@ -72,13 +59,9 @@ const environmentSchema = z
   .refine((env) => !env.DEEPL_ENABLED || !!env.DEEPL_API_KEY, {
     path: ["DEEPL_API_KEY"],
   })
-  .refine(
-    (env) =>
-      env.CONVERSATION_MERGE_MAX_WAIT_MS >= env.CONVERSATION_MERGE_WINDOW_MS,
-    {
-      path: ["CONVERSATION_MERGE_MAX_WAIT_MS"],
-    },
-  )
+  .refine((env) => env.CONVERSATION_MERGE_MAX_WAIT_MS >= env.CONVERSATION_MERGE_WINDOW_MS, {
+    path: ["CONVERSATION_MERGE_MAX_WAIT_MS"],
+  })
   .transform((env) => ({
     application: {
       environment: env.NODE_ENV,
@@ -117,13 +100,11 @@ const environmentSchema = z
     },
   }));
 
-export type AppConfig = z.infer<typeof environmentSchema>;
+export type AppConfig = zod.infer<typeof environmentSchema>;
 
 export class ConfigurationError extends Error {
   constructor(parameters: string[]) {
-    super(
-      `Invalid or missing configuration parameters: ${parameters.join(", ")}`,
-    );
+    super(`Invalid or missing configuration parameters: ${parameters.join(", ")}`);
     this.name = "ConfigurationError";
   }
 }
@@ -132,9 +113,7 @@ export function loadConfig(environment: NodeJS.ProcessEnv): AppConfig {
   const result = environmentSchema.safeParse(environment);
 
   if (!result.success) {
-    const parameters = [
-      ...new Set(result.error.issues.map((issue) => issue.path.join("."))),
-    ];
+    const parameters = [...new Set(result.error.issues.map((issue) => issue.path.join(".")))];
     throw new ConfigurationError(parameters);
   }
 

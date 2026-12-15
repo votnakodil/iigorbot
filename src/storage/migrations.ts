@@ -186,11 +186,14 @@ CREATE TABLE reaction_decisions (
 
 export type Migration = { version: number; sql: string };
 
-export function atomic<T>(db: Database, action: () => T): T {
-  if (db.isTransaction) throw new Error("Nested storage transaction");
-  if (action.constructor.name === "AsyncFunction")
+export function atomic<T>(database: Database, action: () => T): T {
+  if (database.isTransaction) {
+    throw new Error("Nested storage transaction");
+  }
+  if (action.constructor.name === "AsyncFunction") {
     throw new Error("Async storage transaction");
-  db.exec("BEGIN IMMEDIATE");
+  }
+  database.exec("BEGIN IMMEDIATE");
   try {
     const result = action();
     if (
@@ -201,32 +204,32 @@ export function atomic<T>(db: Database, action: () => T): T {
     ) {
       throw new Error("Async storage transaction");
     }
-    db.exec("COMMIT");
+    database.exec("COMMIT");
     return result;
   } catch (error) {
-    if (db.isTransaction) db.exec("ROLLBACK");
+    if (database.isTransaction) {
+      database.exec("ROLLBACK");
+    }
     throw error;
   }
 }
 
-export function migrate(
-  db: Database,
-  steps: readonly Migration[] = migrations,
-) {
+export function migrate(database: Database, steps: readonly Migration[] = migrations) {
   for (const [index, step] of steps.entries()) {
-    if (step.version !== index + 1)
+    if (step.version !== index + 1) {
       throw new Error("Invalid migration sequence");
+    }
   }
-  atomic(db, () => {
-    using query = db.prepare("PRAGMA user_version");
+  atomic(database, () => {
+    using query = database.prepare("PRAGMA user_version");
     const version = query.get()?.user_version;
     if (typeof version !== "number" || version < 0 || version > steps.length) {
       throw new Error("Unsupported database schema version");
     }
     for (const step of steps.slice(version)) {
-      db.exec(step.sql);
+      database.exec(step.sql);
       // Only trusted, sequential migration versions are interpolated.
-      db.exec(`PRAGMA user_version = ${step.version}`);
+      database.exec(`PRAGMA user_version = ${step.version}`);
     }
   });
 }
