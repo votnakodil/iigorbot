@@ -30,7 +30,7 @@ test("creates private file and parent, uses WAL and persists across reopening", 
   expect(existsSync(path)).toBe(true);
   expect(opened.diagnostics()).toEqual({
     sqliteVersion: expect.stringMatching(/^3\./),
-    schemaVersion: 1,
+    schemaVersion: 2,
     journalMode: "wal",
     synchronous: 2,
     foreignKeys: 1,
@@ -42,7 +42,7 @@ test("creates private file and parent, uses WAL and persists across reopening", 
   {
     using db = new Database(path);
     expect(db.prepare("PRAGMA journal_mode").get()?.journal_mode).toBe("wal");
-    expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(1);
+    expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(2);
     expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe(
       "ok",
     );
@@ -107,11 +107,11 @@ test("refuses a newer schema and releases failed initialization connection", () 
   opened.close();
   {
     using db = new Database(path);
-    db.exec("PRAGMA user_version=2");
+    db.exec("PRAGMA user_version=3");
   }
   expect(() => Storage.open(path)).toThrow("Unsupported database schema");
   using db = new Database(path, { timeout: 20 });
-  expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(2);
+  expect(db.prepare("PRAGMA user_version").get()?.user_version).toBe(3);
   db.exec("BEGIN EXCLUSIVE; ROLLBACK");
 });
 

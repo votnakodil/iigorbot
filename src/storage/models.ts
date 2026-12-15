@@ -58,6 +58,7 @@ export const updateInput = z.object({
 });
 export type UpdateInput = z.infer<typeof updateInput>;
 export const cursorRow = z.object({
+  epoch: uint,
   bot_id: id,
   last_committed_offset: z.string().regex(/^(0|[1-9]\d*)$/),
   updated_at: uint,

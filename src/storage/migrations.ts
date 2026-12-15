@@ -108,6 +108,25 @@ CREATE TABLE chat_settings (
 ) STRICT;
 `,
   },
+  {
+    version: 2,
+    sql: `
+ALTER TABLE polling_cursor ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0 CHECK(epoch>=0);
+ALTER TABLE processed_updates RENAME TO processed_updates_v1;
+CREATE TABLE processed_updates (
+  bot_id TEXT NOT NULL,
+  update_id TEXT NOT NULL,
+  received_at INTEGER NOT NULL CHECK(received_at>=0),
+  type TEXT NOT NULL,
+  disposition TEXT NOT NULL,
+  epoch INTEGER NOT NULL DEFAULT 0 CHECK(epoch>=0),
+  PRIMARY KEY(bot_id,epoch,update_id)
+) STRICT;
+INSERT INTO processed_updates(bot_id,update_id,received_at,type,disposition)
+SELECT bot_id,update_id,received_at,type,disposition FROM processed_updates_v1;
+DROP TABLE processed_updates_v1;
+`,
+  },
 ] satisfies readonly Migration[];
 
 export type Migration = { version: number; sql: string };

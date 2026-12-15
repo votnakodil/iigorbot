@@ -301,28 +301,37 @@ export class Storage {
     ).map((row) => messageRow.parse(row));
   }
 
-  registerUpdate(update: UpdateInput) {
+  registerUpdate(
+    update: UpdateInput,
+    epoch = this.getCursor(update.bot_id)?.epoch ?? 0,
+  ) {
     const v = updateInput.parse(update);
     return (
       run(
         this.#db,
-        `INSERT INTO processed_updates VALUES(?,?,?,?,?) ON CONFLICT(bot_id,update_id) DO NOTHING`,
+        `INSERT INTO processed_updates VALUES(?,?,?,?,?,?) ON CONFLICT(bot_id,epoch,update_id) DO NOTHING`,
         v.bot_id,
         v.update_id,
         v.received_at,
         v.type,
         v.disposition,
+        epoch,
       ).changes === 1
     );
   }
 
-  hasUpdate(botId: string, updateId: string) {
+  hasUpdate(
+    botId: string,
+    updateId: string,
+    epoch = this.getCursor(botId)?.epoch ?? 0,
+  ) {
     return (
       get(
         this.#db,
-        "SELECT 1 FROM processed_updates WHERE bot_id=? AND update_id=?",
+        "SELECT 1 FROM processed_updates WHERE bot_id=? AND update_id=? AND epoch=?",
         botId,
         updateId,
+        epoch,
       ) !== undefined
     );
   }
@@ -343,15 +352,18 @@ export class Storage {
     expected: string | undefined,
     received: readonly string[],
     now: number,
+    epoch = this.getCursor(botId)?.epoch ?? 0,
+    recovery = false,
   ) {
-    if (this.getCursor(botId)?.last_committed_offset !== expected)
+    const previous = this.getCursor(botId);
+    if (previous?.last_committed_offset !== expected)
       throw new Error("Stale polling cursor");
-    let next = BigInt(expected ?? "0");
+    let next = BigInt(recovery ? "0" : (expected ?? "0"));
     for (const id of received) {
       if (
         !/^(0|[1-9]\d*)$/.test(id) ||
         BigInt(id) < next ||
-        !this.hasUpdate(botId, id)
+        !this.hasUpdate(botId, id, epoch)
       ) {
         throw new Error("Invalid or unprocessed polling prefix");
       }
@@ -359,16 +371,18 @@ export class Storage {
     }
     const cursor = cursorRow.parse({
       bot_id: botId,
+      epoch,
       last_committed_offset: next.toString(),
-      updated_at: now,
+      updated_at: received.length === 0 && previous ? previous.updated_at : now,
     });
     run(
       this.#db,
-      `INSERT INTO polling_cursor VALUES(?,?,?) ON CONFLICT(bot_id) DO UPDATE SET
-      last_committed_offset=excluded.last_committed_offset,updated_at=excluded.updated_at`,
+      `INSERT INTO polling_cursor(bot_id,last_committed_offset,updated_at,epoch) VALUES(?,?,?,?) ON CONFLICT(bot_id) DO UPDATE SET
+      last_committed_offset=excluded.last_committed_offset,updated_at=excluded.updated_at,epoch=excluded.epoch`,
       cursor.bot_id,
       cursor.last_committed_offset,
       cursor.updated_at,
+      cursor.epoch,
     );
     return cursor;
   }
@@ -498,13 +512,95 @@ export class Storage {
       update: UpdateInput;
       jobs: readonly Job[];
       messages?: readonly MessageInput[];
+      incoming?: {
+        identity: ConversationIdentity;
+        messageId: string;
+        content: string;
+      };
     }[],
     now = Date.now(),
+    options?: { epoch: number; recover: boolean },
   ) {
     return atomic(this.#db, () => {
-      for (const { update, jobs, messages = [] } of batch) {
+      const previous = this.getCursor(botId);
+      const currentEpoch = previous?.epoch ?? 0;
+      if (
+        previous?.last_committed_offset !== expected ||
+        (options && options.epoch !== currentEpoch)
+      )
+        throw new Error("Stale polling cursor");
+      const recovery = options?.recover ?? false;
+      if (
+        recovery &&
+        (!previous ||
+          batch.length === 0 ||
+          now - previous.updated_at < 5 * 86400000)
+      )
+        throw new Error("Invalid polling recovery");
+      const epoch = currentEpoch + Number(recovery);
+      const advance: string[] = [];
+      let last: bigint | undefined;
+      for (const { update, jobs, messages = [], incoming } of batch) {
         if (update.bot_id !== botId) throw new Error("Mismatched update bot");
-        if (!this.registerUpdate(update)) continue;
+        const id = BigInt(updateInput.parse(update).update_id);
+        if (last !== undefined && id < last)
+          throw new Error("Unordered polling prefix");
+        last = id;
+        if (!recovery && id < BigInt(expected ?? "0")) {
+          if (!this.hasUpdate(botId, update.update_id, epoch))
+            throw new Error("Invalid polling prefix");
+          continue;
+        }
+        if (advance.at(-1) !== update.update_id) advance.push(update.update_id);
+        if (!this.registerUpdate(update, epoch)) continue;
+        if (incoming) {
+          if (
+            incoming.identity.bot_id !== botId ||
+            incoming.identity.mode !== "ordinary" ||
+            update.disposition !== "accepted" ||
+            jobs.length !== 0 ||
+            messages.length !== 0
+          )
+            throw new Error("Invalid ordinary incoming update");
+          const conversation = this.createConversation(incoming.identity, now);
+          if (
+            !get(
+              this.#db,
+              "SELECT 1 FROM messages WHERE conversation_id=? AND source_message_id=?",
+              conversation.id,
+              incoming.messageId,
+            )
+          ) {
+            const key = JSON.stringify([conversation.id, incoming.messageId]);
+            // Job identity is stable even if Telegram resets the update sequence.
+            if (!this.getJob(key)) {
+              const message = this.addMessage({
+                conversation_id: conversation.id,
+                role: "user",
+                source_update_id: update.update_id,
+                source_message_id: incoming.messageId,
+                content: incoming.content,
+                created_at: update.received_at,
+                turn_id: key,
+              });
+              this.#insertJob({
+                id: key,
+                conversation_id: conversation.id,
+                generation: conversation.generation,
+                type: "ordinary_text",
+                payload: { message_id: message.id },
+                status: "queued",
+                attempt: 0,
+                not_before: now,
+                lease_until: null,
+                idempotency_key: key,
+                error_code: null,
+                created_at: now,
+                updated_at: now,
+              });
+            }
+          }
+        }
         for (const message of messages) {
           if (
             this.#conversation(message.conversation_id).bot_id !== botId ||
@@ -523,8 +619,10 @@ export class Storage {
       return this.#saveCursor(
         botId,
         expected,
-        batch.map((item) => item.update.update_id),
-        now,
+        advance,
+        advance.length === 0 && previous ? previous.updated_at : now,
+        epoch,
+        recovery,
       );
     });
   }
