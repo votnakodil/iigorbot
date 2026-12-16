@@ -116,9 +116,11 @@ export function createTelegramTransport(token: string, fetchOverride?: (url: str
       }
       try {
         return await withSignal(signal, (inner) => api.setMessageReaction(destination.chatId, id, [{ type: "emoji", emoji }], { is_big: false }, inner));
-      } catch {
-        signal.throwIfAborted();
-        return false;
+      } catch (error) {
+        if (error instanceof GrammyError && error.error_code === 400) {
+          return false;
+        }
+        throw deliveryFailure(error);
       }
     },
     getMe: (signal) => withSignal(signal, (inner) => api.getMe(inner)),
@@ -209,8 +211,8 @@ export function validReaction(emoji: unknown): emoji is ReactionTypeEmoji["emoji
 async function outbound<T>(signal: AbortSignal, action: (inner: GrammyAbortController["signal"]) => Promise<T>): Promise<T> {
   try {
     return await withSignal(signal, action);
-  } catch {
-    throw new TelegramFailure(UNCERTAIN_OUTCOME);
+  } catch (error) {
+    throw deliveryFailure(error);
   }
 }
 
@@ -221,6 +223,27 @@ export class TelegramFailure extends Error {
     super(`Telegram gateway: ${code}`);
     this.code = code;
   }
+}
+
+export class DeliveryRefusal extends TelegramFailure {
+  readonly retryMs: number | undefined;
+
+  constructor(retryMs?: number) {
+    super("outbound operation refused");
+    this.retryMs = retryMs;
+  }
+}
+
+function deliveryFailure(error: unknown) {
+  if (!(error instanceof GrammyError) || error.error_code < 400 || error.error_code >= 500 || error.error_code === 408) {
+    return new TelegramFailure(UNCERTAIN_OUTCOME);
+  }
+
+  const seconds = error.parameters.retry_after;
+  if (error.error_code === RATE_LIMIT && seconds && Number.isSafeInteger(seconds) && seconds > 0 && seconds <= MAX_RETRY_AFTER_SECONDS) {
+    return new DeliveryRefusal(seconds * SECOND_MS);
+  }
+  return new DeliveryRefusal();
 }
 
 function failureReason(code: number | undefined) {

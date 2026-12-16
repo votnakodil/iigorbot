@@ -153,7 +153,7 @@ iigorbot/
 - [x] Long Polling, authorization and update deduplication
 - [x] Ordinary, Business and Inline modes
 - [x] `/start`, `/settings`, `/transcribe` and memory management
-- [ ] Job queue, message grouping and sequential delivery
+- [x] Job queue, message grouping and sequential delivery
 - [ ] Conversation lifecycle, typing and manual control
 - [ ] Job recovery and error notifications
 

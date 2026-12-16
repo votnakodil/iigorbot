@@ -20,7 +20,7 @@ const FIND_REACTION_SOURCE = `
          COALESCE(settings.owner_pause OR NOT settings.allow_auto, 0) AS blocked
   FROM conversations c
   JOIN messages m ON m.conversation_id = c.id AND m.source_message_id = ? AND m.role = ?
-  JOIN jobs j ON j.conversation_id = c.id AND j.id = m.turn_id AND j.generation = c.generation
+  JOIN jobs j ON j.conversation_id = c.id AND COALESCE(j.leader_id, j.id) = m.turn_id AND j.generation = c.generation
     AND j.id = json_array(c.id, m.source_message_id)
   LEFT JOIN reaction_decisions decision ON decision.job_id = j.id
   LEFT JOIN chat_settings settings ON settings.conversation_id = c.id
@@ -39,44 +39,45 @@ function eligibleSource(database: Database, identity: ConversationIdentity, mess
 }
 
 export function reactionStore(database: Database) {
-  function reactionDecision(identity: ConversationIdentity, messageId: string, generation: number, probability: number) {
+  function decide(identity: ConversationIdentity, messageId: string, generation: number, probability: number) {
     if (identity.mode !== CONVERSATION_MODE.ORDINARY || !Number.isFinite(probability) || probability < 0 || probability > 1) {
       return false;
     }
 
-    return atomic(database, () => {
-      const source = eligibleSource(database, identity, messageId, generation);
-      if (!source) {
-        return false;
-      }
+    const source = eligibleSource(database, identity, messageId, generation);
+    if (!source) {
+      return false;
+    }
 
-      if (source.allowed !== null) {
-        return source.allowed === 1;
-      }
+    if (source.allowed !== null) {
+      return source.allowed === 1;
+    }
 
-      const key = [identity.bot_id, identity.mode, identity.connection_id, source.conversationId, messageId, String(generation)];
-      const allowed = probabilityAllows(key, probability);
+    const key = [identity.bot_id, identity.mode, identity.connection_id, source.conversationId, messageId, String(generation)];
+    const allowed = probabilityAllows(key, probability);
 
-      run(database, "INSERT INTO reaction_decisions (job_id, allowed) VALUES (?, ?)", source.jobId, Number(allowed));
+    run(database, "INSERT INTO reaction_decisions (job_id, allowed) VALUES (?, ?)", source.jobId, Number(allowed));
 
-      return allowed;
-    });
+    return allowed;
   }
 
-  function claimOrdinaryReaction(identity: ConversationIdentity, messageId: string, generation: number) {
+  function claim(identity: ConversationIdentity, messageId: string, generation: number) {
     if (identity.mode !== CONVERSATION_MODE.ORDINARY) {
       return false;
     }
 
-    return atomic(database, () => {
-      const source = eligibleSource(database, identity, messageId, generation);
-      if (source?.allowed !== 1 || source.blocked) {
-        return false;
-      }
+    const source = eligibleSource(database, identity, messageId, generation);
+    if (source?.allowed !== 1 || source.blocked) {
+      return false;
+    }
 
-      return run(database, "INSERT INTO reaction_claims (job_id) VALUES (?) ON CONFLICT DO NOTHING", source.jobId).changes === 1;
-    });
+    return run(database, "INSERT INTO reaction_claims (job_id) VALUES (?) ON CONFLICT DO NOTHING", source.jobId).changes === 1;
   }
 
-  return { reactionDecision, claimOrdinaryReaction };
+  return {
+    decide,
+    claim,
+    reactionDecision: (...args: Parameters<typeof decide>) => atomic(database, () => decide(...args)),
+    claimOrdinaryReaction: (...args: Parameters<typeof claim>) => atomic(database, () => claim(...args)),
+  };
 }

@@ -1,0 +1,79 @@
+import type { ReactionTypeEmoji } from "grammy/types";
+import { z as zod } from "zod";
+import { CONVERSATION_MODE, JOB_TYPE, MAX_GROUP_SIZE, MAX_REPLY_PARTS, RESULT } from "../constants.ts";
+import type { AudioInput } from "../interactions.ts";
+import type { Conversation, Outbox } from "../storage/models.ts";
+import { validReaction } from "../telegram/api.ts";
+import { MAX_TEXT_LENGTH } from "../telegram/constants.ts";
+import { MESSAGE } from "../telegram/messages.ts";
+
+export type InputMessage = { messageId: string; text: string; date: number };
+type Input =
+  | { type: typeof JOB_TYPE.ORDINARY | typeof JOB_TYPE.BUSINESS; messages: InputMessage[] }
+  | { type: typeof JOB_TYPE.INLINE; messages: InputMessage[]; inlineId: string }
+  | { type: typeof JOB_TYPE.TRANSCRIBE; audio: AudioInput };
+
+export type Task = Input & { id: string; conversation: Conversation };
+
+const reaction = zod.strictObject({
+  messageId: zod.string().regex(/^[1-9]\d*$/),
+  emoji: zod.custom<ReactionTypeEmoji["emoji"]>(validReaction),
+});
+
+const reply = zod.strictObject({
+  kind: zod.literal(RESULT.REPLY),
+  texts: zod.array(zod.string().trim().min(1)).max(MAX_REPLY_PARTS).default([]),
+  reactions: zod.array(reaction).max(MAX_GROUP_SIZE).default([]),
+});
+
+const result = zod.discriminatedUnion("kind", [reply, zod.strictObject({ kind: zod.literal(RESULT.NONE) }), zod.strictObject({ kind: zod.literal(RESULT.HANDOFF) })]);
+export type Processor = (task: Task, signal: AbortSignal) => Promise<zod.input<typeof result>>;
+export type Processors = Partial<Record<Task["type"], Processor>>;
+type Action = Pick<Outbox, "destination" | "content">;
+
+function limitText(text: string, limit: number) {
+  if (text.length <= limit) {
+    return text;
+  }
+
+  const segments = new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text);
+  const boundary = segments.containing(limit);
+  return text.slice(0, boundary?.index ?? limit).trimEnd();
+}
+
+export function validateResult(task: Task, value: unknown) {
+  const parsed = result.parse(value);
+  const actions: Action[] = [];
+  if (parsed.kind !== RESULT.REPLY) {
+    return { kind: parsed.kind, actions };
+  }
+
+  const chat = task.conversation;
+  const inlineId = task.type === JOB_TYPE.INLINE ? task.inlineId : undefined;
+  const texts = inlineId ? [parsed.texts.join("\n\n")] : parsed.texts;
+  const prefix = chat.mode === CONVERSATION_MODE.BUSINESS ? MESSAGE.BUSINESS_PREFIX : "";
+
+  for (const text of texts) {
+    const content = limitText(text, MAX_TEXT_LENGTH - prefix.length);
+    if (!content) {
+      throw new Error("Empty response");
+    }
+
+    actions.push({ destination: inlineId ? { ...chat, inlineId } : chat, content });
+  }
+
+  const targets = new Set<string>();
+  for (const { messageId, emoji } of parsed.reactions) {
+    if (task.type !== JOB_TYPE.ORDINARY || targets.has(messageId) || !task.messages.some((message) => message.messageId === messageId)) {
+      throw new Error("Invalid reaction target");
+    }
+
+    targets.add(messageId);
+    actions.push({ destination: { ...chat, reactionTo: messageId }, content: emoji });
+  }
+
+  if (!actions.length) {
+    throw new Error("Missing action");
+  }
+  return { kind: parsed.kind, actions };
+}

@@ -140,7 +140,7 @@ test("migration v1 preserves data and assigns epoch zero", () => {
 
   const storage = Storage.open(databasePath);
   try {
-    expect(storage.diagnostics().schemaVersion).toBe(4);
+    expect(storage.diagnostics().schemaVersion).toBe(5);
     expect(storage.getCursor("42")).toEqual({
       bot_id: "42",
       last_committed_offset: "11",

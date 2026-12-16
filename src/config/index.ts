@@ -1,5 +1,5 @@
 import { z as zod } from "zod";
-import { DEFAULT_REACTION_PROBABILITY, DEFAULT_REACTIONS_ENABLED, MAX_INTERACTIONS, MINUTE_MS, SECOND_MS } from "../constants.ts";
+import { DEFAULT_REACTION_PROBABILITY, DEFAULT_REACTIONS_ENABLED, MAX_INTERACTIONS, MERGE_DEFAULTS, MINUTE_MS } from "../constants.ts";
 
 const nonEmpty = zod.string().trim().min(1);
 const optionalKey = zod
@@ -43,8 +43,8 @@ const environmentSchema = zod
     DEEPL_ENABLED: enabled.default(false),
     DEEPL_API_KEY: optionalKey,
     CONVERSATION_MAX_INTERACTIONS: integer(1, MAX_INTERACTIONS).default(MAX_INTERACTIONS),
-    CONVERSATION_MERGE_WINDOW_MS: integer(1, MINUTE_MS).default(SECOND_MS),
-    CONVERSATION_MERGE_MAX_WAIT_MS: integer(1, MINUTE_MS).default(5 * SECOND_MS),
+    CONVERSATION_MERGE_WINDOW_MS: integer(1, MINUTE_MS).default(MERGE_DEFAULTS.mergeWindowMs),
+    CONVERSATION_MERGE_MAX_WAIT_MS: integer(1, MINUTE_MS).default(MERGE_DEFAULTS.mergeMaxWaitMs),
     CONVERSATION_REACTIONS_ENABLED: enabled.default(DEFAULT_REACTIONS_ENABLED),
     CONVERSATION_REACTION_PROBABILITY: zod
       .string()

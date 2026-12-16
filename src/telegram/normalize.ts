@@ -142,6 +142,7 @@ type NormalizedUpdate = {
     content: string | undefined;
   };
   incoming?: {
+    date?: number;
     identity: ConversationIdentity;
     messageId: string;
     content: string;
@@ -434,7 +435,7 @@ export function normalizeBatch(raw: unknown, botId: string, ownerId: string, now
       update: { ...update, disposition: UPDATE_DISPOSITION.ACCEPTED },
       jobs: [],
       normalized,
-      incoming: { identity, messageId: normalized.messageId, content: telegramMessage.text },
+      incoming: { ...(telegramMessage.date ? { date: telegramMessage.date * SECOND_MS } : {}), identity, messageId: normalized.messageId, content: telegramMessage.text },
     };
   });
 }

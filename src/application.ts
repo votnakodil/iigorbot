@@ -1,11 +1,13 @@
 import { env, stderr, stdout } from "node:process";
 import { ConfigurationError, loadConfig } from "./config/index.ts";
+import type { Processors } from "./conversation/processor.ts";
 import { Storage } from "./storage/index.ts";
 import { TelegramFailure, type TelegramTransport } from "./telegram/api.ts";
 import { TelegramGateway } from "./telegram/index.ts";
 
 type ApplicationOptions = {
   environment?: NodeJS.ProcessEnv;
+  processors?: Processors;
   transportFactory?: (token: string) => TelegramTransport;
   signal?: AbortSignal;
   log?: (event: string) => void;
@@ -33,7 +35,7 @@ export async function runApplication(options: ApplicationOptions = {}) {
   let storage: Storage;
 
   try {
-    storage = Storage.open(config.storage.sqlitePath, config.conversation.maxInteractions);
+    storage = Storage.open(config.storage.sqlitePath, config.conversation.maxInteractions, config.conversation);
   } catch {
     report(STORAGE_ERROR);
     return 1;
@@ -54,6 +56,8 @@ export async function runApplication(options: ApplicationOptions = {}) {
     if (transportFactory) {
       const gateway = new TelegramGateway({
         storage,
+        processors: options.processors ?? {},
+        maxHeavyOperations: config.conversation.maxHeavyOperations,
         transport: transportFactory(config.telegram.botToken),
         ownerId: config.telegram.ownerUserId,
         policy: {

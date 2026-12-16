@@ -44,10 +44,11 @@ const CANCEL_PENDING_OUTPUT = `
 
 const CANCEL_OLD_JOBS = `
   UPDATE jobs
-  SET status = 'cancelled', updated_at = ?
+  SET status = 'cancelled', lease_until = NULL, updated_at = ?
   WHERE conversation_id = ?
     AND generation < ?
     AND status IN ('queued', 'running', 'ready')
+    AND (outcome IS NULL OR outcome='reply')
 `;
 
 const REMEMBER_INLINE_QUERIES = `
@@ -68,7 +69,7 @@ const REMEMBER_MESSAGES = `
 
 const SCRUB_JOBS = `
   UPDATE jobs
-  SET payload = '{}', status = CASE WHEN status = 'sending' THEN 'uncertain' ELSE status END
+  SET payload = '{}', lease_until = NULL, status = CASE WHEN status = 'sending' THEN 'uncertain' ELSE status END
   WHERE conversation_id = ?
 `;
 

@@ -1,7 +1,7 @@
 import { closeSync, mkdirSync, openSync, rmSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { backup, Database } from "node:sqlite";
-import { COMMAND_STATUS, CONVERSATION_MODE, MAX_INTERACTIONS, POLLING_RECOVERY_MS, UPDATE_DISPOSITION } from "../constants.ts";
+import { COMMAND_STATUS, CONVERSATION_MODE, MAX_INTERACTIONS, MERGE_DEFAULTS, POLLING_RECOVERY_MS, UPDATE_DISPOSITION } from "../constants.ts";
 import type { StoredAction, StoredEvent } from "../interactions.ts";
 import { type AdminPolicy, DEFAULT_POLICY } from "../preferences.ts";
 import { conversationStore } from "./conversations.ts";
@@ -11,6 +11,7 @@ import { eventStore } from "./events.ts";
 import { jobStore } from "./jobs.ts";
 import { atomic, migrate } from "./migrations.ts";
 import { type ConversationIdentity, type Job, type MessageInput, type UpdateInput, updateInput } from "./models.ts";
+import { type QueueOptions, queueStore } from "./queue.ts";
 import { reactionStore } from "./reactions.ts";
 import { type AdminStore, settingsStore } from "./settings.ts";
 
@@ -24,7 +25,7 @@ type BatchItem<Action> = {
   messages?: readonly MessageInput[];
   effect?: StoredEvent;
   administer?: AdminHandler<Action>;
-  incoming?: { identity: ConversationIdentity; messageId: string; content: string };
+  incoming?: { date?: number; identity: ConversationIdentity; messageId: string; content: string };
 };
 
 type CommitOptions<Action> = {
@@ -89,7 +90,7 @@ export class Storage {
 
   #backingUp = false;
 
-  private constructor(database: Database, maxInteractions: number) {
+  private constructor(database: Database, maxInteractions: number, merge: typeof MERGE_DEFAULTS) {
     this.#database = database;
 
     this.#conversations = conversationStore(database, maxInteractions);
@@ -102,7 +103,7 @@ export class Storage {
     this.history = this.#conversations.history;
     this.recentInteractions = this.#conversations.recentInteractions;
 
-    this.#jobs = jobStore(database, this.#conversations);
+    this.#jobs = jobStore(database, this.#conversations, merge);
     this.addJob = this.#jobs.addJob;
     this.getJob = this.#jobs.getJob;
     this.addOutbox = this.#jobs.addOutbox;
@@ -130,7 +131,7 @@ export class Storage {
     this.claimOrdinaryReaction = this.#reactions.claimOrdinaryReaction;
   }
 
-  static open(path: string, maxInteractions = MAX_INTERACTIONS): Storage {
+  static open(path: string, maxInteractions = MAX_INTERACTIONS, merge = MERGE_DEFAULTS): Storage {
     if (!Number.isSafeInteger(maxInteractions) || maxInteractions < 1 || maxInteractions > MAX_INTERACTIONS) {
       throw new Error("Invalid interaction limit");
     }
@@ -164,11 +165,16 @@ export class Storage {
         throw new Error("SQLite configuration failed");
       }
       migrate(database);
-      return new Storage(database, maxInteractions);
+      return new Storage(database, maxInteractions, merge);
     } catch (error) {
       database.close();
       throw error;
     }
+  }
+
+  queue(options: QueueOptions) {
+    const stores = { conversations: this.#conversations, jobs: this.#jobs, settings: this.#settings, reactions: this.#reactions };
+    return queueStore(this.#database, stores, options);
   }
 
   diagnostics() {
@@ -282,7 +288,7 @@ export class Storage {
             throw new Error("Invalid ordinary incoming update");
           }
           const conversation = this.createConversation(incoming.identity, now);
-          this.#jobs.queueIncoming(conversation, incoming.messageId, incoming.content, update, update.received_at, now);
+          this.#jobs.queueIncoming(conversation, incoming.messageId, incoming.content, update, incoming.date ?? update.received_at, now);
         }
 
         for (const message of messages) {

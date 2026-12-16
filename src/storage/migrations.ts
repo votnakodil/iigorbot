@@ -182,6 +182,22 @@ CREATE TABLE reaction_decisions (
 ) STRICT;
 `,
   },
+  {
+    version: 5,
+    sql: `
+ALTER TABLE jobs ADD COLUMN leader_id TEXT REFERENCES jobs(id) ON DELETE CASCADE;
+ALTER TABLE jobs ADD COLUMN outcome TEXT CHECK(outcome IN ('reply','none','handoff'));
+CREATE INDEX jobs_members ON jobs(leader_id) WHERE leader_id IS NOT NULL;
+CREATE INDEX jobs_dialog ON jobs(conversation_id,generation)
+  WHERE leader_id IS NULL AND status IN ('queued','running','ready','sending','uncertain')
+    AND (outcome IS NULL OR outcome='reply');
+CREATE INDEX jobs_delivery ON jobs(not_before,created_at,id) WHERE status='ready' AND outcome='reply' AND leader_id IS NULL;
+UPDATE jobs SET outcome='reply'
+  WHERE status='ready' AND type IN ('ordinary_text','business_text','inline_text','transcribe')
+    AND EXISTS (SELECT 1 FROM outbox WHERE job_id=jobs.id AND state='pending')
+    AND NOT EXISTS (SELECT 1 FROM outbox WHERE job_id=jobs.id AND state IN ('sending','uncertain'));
+`,
+  },
 ] satisfies readonly Migration[];
 
 export type Migration = { version: number; sql: string };

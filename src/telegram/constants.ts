@@ -27,3 +27,5 @@ export const MENU_ACTION = {
   TRANSCRIBE: "transcribe",
   CLOSE: "close",
 } as const;
+
+export const MAX_TEXT_LENGTH = 4096;

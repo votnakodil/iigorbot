@@ -1,6 +1,8 @@
 import type { InlineQueryResultArticle } from "grammy/types";
 import { z as zod } from "zod";
 import { POLLING_RECOVERY_MS, RESPONSE } from "../constants.ts";
+import type { Processors } from "../conversation/processor.ts";
+import { startQueue } from "../conversation/queue.ts";
 import type { Storage } from "../storage/index.ts";
 import { type PollingRequest, request, TelegramFailure, type TelegramTransport } from "./api.ts";
 import { type AdminPolicy, DEFAULT_POLICY } from "./commands.ts";
@@ -33,6 +35,8 @@ type GatewayDependencies = {
   transport: TelegramTransport;
   ownerId: string;
   policy?: AdminPolicy;
+  processors?: Processors;
+  maxHeavyOperations?: number;
   now?: () => number;
   log?: (event: string) => void;
 };
@@ -45,13 +49,16 @@ export class TelegramGateway {
     this.dependencies = dependencies;
   }
 
-  async run(signal: AbortSignal) {
+  async run(parent: AbortSignal) {
     if (this.#active) {
       throw new TelegramFailure("poller already active");
     }
 
     this.#active = true;
     const { storage, transport, ownerId, policy = DEFAULT_POLICY, now = Date.now, log = () => {} } = this.dependencies;
+    const failure = new AbortController();
+    const signal = AbortSignal.any([parent, failure.signal]);
+    let worker: ReturnType<typeof startQueue> | undefined;
     let activeBot: string | undefined;
     try {
       const response = await request(() => transport.getMe(signal), signal, log);
@@ -69,6 +76,10 @@ export class TelegramGateway {
 
       activeBots.add(botId);
       activeBot = botId;
+      const { processors, maxHeavyOperations = 1 } = this.dependencies;
+      if (processors && Object.values(processors).some(Boolean)) {
+        worker = startQueue({ storage, transport, processors, maxHeavyOperations, policy, botId, ownerId, now, signal, onError: () => failure.abort() });
+      }
       log("telegram polling initialized");
 
       while (!signal.aborted) {
@@ -121,6 +132,7 @@ export class TelegramGateway {
           policy,
         });
 
+        worker?.wake();
         for (const action of actions) {
           if (signal.aborted) {
             break;
@@ -141,11 +153,15 @@ export class TelegramGateway {
         throw error instanceof TelegramFailure ? error : new TelegramFailure("invalid update or storage failure");
       }
     } finally {
+      await worker?.stop();
       if (activeBot !== undefined) {
         activeBots.delete(activeBot);
       }
       this.#active = false;
       log("telegram polling stopped");
+    }
+    if (failure.signal.aborted) {
+      throw new TelegramFailure("queue storage failure");
     }
   }
 

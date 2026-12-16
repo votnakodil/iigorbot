@@ -80,7 +80,7 @@ export const outboxInput = zod.object({
   id,
   job_id: id,
   part: uint,
-  destination: conversationIdentity,
+  destination: conversationIdentity.safeExtend({ inlineId: id.optional(), reactionTo: id.optional() }),
   content: zod.string(),
   state: zod.enum(OUTBOX_STATE),
   attempts: uint,
@@ -90,7 +90,7 @@ export const outboxInput = zod.object({
 });
 export type Outbox = zod.infer<typeof outboxInput>;
 export const outboxRow = outboxInput.extend({
-  destination: jsonText.pipe(conversationIdentity),
+  destination: parsedJson.pipe(outboxInput.shape.destination),
 });
 
 const toolPolicy = zod.strictObject({

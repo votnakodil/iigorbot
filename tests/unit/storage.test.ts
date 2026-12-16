@@ -295,7 +295,7 @@ describe("migration and transaction mechanism", () => {
       migrate(database, [
         ...migrations,
         {
-          version: 5,
+          version: 6,
           sql: "CREATE TABLE test_failure (id INTEGER); INVALID SQL;",
         },
       ]),
@@ -303,7 +303,7 @@ describe("migration and transaction mechanism", () => {
     expect(database.prepare("PRAGMA user_version").get()?.user_version).toBe(0);
     expect(database.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all()).toEqual([]);
     migrate(database);
-    expect(database.prepare("PRAGMA user_version").get()?.user_version).toBe(4);
+    expect(database.prepare("PRAGMA user_version").get()?.user_version).toBe(5);
     expect(() => migrate(database, [{ version: 2, sql: "SELECT 1" }])).toThrow("sequence");
   });
 

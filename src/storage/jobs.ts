@@ -1,5 +1,5 @@
 import type { Database } from "node:sqlite";
-import { CONVERSATION_MODE, JOB_STATUS, JOB_TYPE, MESSAGE_ROLE } from "../constants.ts";
+import { CONVERSATION_MODE, JOB_STATUS, JOB_TYPE, MAX_GROUP_SIZE, type MERGE_DEFAULTS, MESSAGE_ROLE } from "../constants.ts";
 import type { Conversations } from "./conversations.ts";
 import { all, get, run } from "./database.ts";
 import { atomic } from "./migrations.ts";
@@ -13,8 +13,8 @@ const TEXT_JOB = {
 
 const INSERT_JOB = `
   INSERT INTO jobs (id, conversation_id, generation, type, payload, status,
-    attempt, not_before, lease_until, idempotency_key, error_code, created_at, updated_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    attempt, not_before, lease_until, idempotency_key, error_code, created_at, updated_at, leader_id)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `;
 
 const INSERT_OUTBOX = `
@@ -32,12 +32,43 @@ const FIND_DUPLICATE = `
   LIMIT 1
 `;
 
-export function jobStore(database: Database, conversations: Conversations) {
+const LAST_GROUP = `
+  SELECT id, type, status, created_at, not_before
+  FROM jobs
+  WHERE conversation_id = ? AND generation = ? AND leader_id IS NULL
+    AND status IN ('queued','running','ready','sending','uncertain') AND (outcome IS NULL OR outcome='reply')
+  ORDER BY rowid DESC LIMIT 1
+`;
+
+const EXTEND_GROUP = `
+  UPDATE jobs SET not_before = ?, updated_at = ?
+  WHERE id = ? AND (SELECT COUNT(*) FROM jobs WHERE leader_id = ?) < ?
+`;
+
+export function jobStore(database: Database, conversations: Conversations, merge: typeof MERGE_DEFAULTS) {
+  function planGroup(chat: Conversation, now: number) {
+    if (chat.mode === CONVERSATION_MODE.INLINE) {
+      return { deadline: now };
+    }
+
+    const deadline = now + merge.mergeWindowMs;
+    const last = get(database, LAST_GROUP, chat.id, chat.generation);
+    if (!last || last.type !== TEXT_JOB[chat.mode] || last.status !== JOB_STATUS.QUEUED || Number(last.not_before) <= now) {
+      return { deadline };
+    }
+
+    const until = Math.min(deadline, Number(last.created_at) + merge.mergeMaxWaitMs);
+    const leader = String(last.id);
+    const extended = run(database, EXTEND_GROUP, until, now, leader, leader, MAX_GROUP_SIZE - 1);
+
+    return extended.changes ? { leader, deadline: until } : { deadline };
+  }
+
   function addJob(job: Job) {
     atomic(database, () => insertJob(job));
   }
 
-  function insertJob(job: Job) {
+  function insertJob(job: Job, leader?: string) {
     const validated = jobInput.parse(job);
     if (conversations.conversation(validated.conversation_id).generation !== validated.generation) {
       throw new Error("Stale job generation");
@@ -59,6 +90,7 @@ export function jobStore(database: Database, conversations: Conversations) {
       validated.error_code,
       validated.created_at,
       validated.updated_at,
+      leader ?? null,
     );
   }
 
@@ -81,6 +113,10 @@ export function jobStore(database: Database, conversations: Conversations) {
       throw new Error("Invalid outbox destination");
     }
 
+    writePart(validated);
+  }
+
+  function writePart(validated: Outbox) {
     run(
       database,
       INSERT_OUTBOX,
@@ -121,6 +157,7 @@ export function jobStore(database: Database, conversations: Conversations) {
       return;
     }
 
+    const group = planGroup(conversation, update.received_at);
     const message = conversations.addMessage({
       conversation_id: conversation.id,
       role: MESSAGE_ROLE.USER,
@@ -128,26 +165,29 @@ export function jobStore(database: Database, conversations: Conversations) {
       source_message_id: messageId,
       content,
       created_at: date,
-      turn_id: key,
+      turn_id: group.leader ?? key,
     });
-    insertJob({
-      id: key,
-      conversation_id: conversation.id,
-      generation: conversation.generation,
-      type: TEXT_JOB[conversation.mode],
-      payload: {
-        message_id: message.id,
-        ...(inline ? { inline_message_id: inline.messageId, result_id: inline.resultId } : {}),
+    insertJob(
+      {
+        id: key,
+        conversation_id: conversation.id,
+        generation: conversation.generation,
+        type: TEXT_JOB[conversation.mode],
+        payload: {
+          message_id: message.id,
+          ...(inline ? { inline_message_id: inline.messageId, result_id: inline.resultId } : {}),
+        },
+        status: JOB_STATUS.QUEUED,
+        attempt: 0,
+        not_before: group.deadline,
+        lease_until: null,
+        idempotency_key: key,
+        error_code: null,
+        created_at: update.received_at,
+        updated_at: now,
       },
-      status: JOB_STATUS.QUEUED,
-      attempt: 0,
-      not_before: now,
-      lease_until: null,
-      idempotency_key: key,
-      error_code: null,
-      created_at: now,
-      updated_at: now,
-    });
+      group.leader,
+    );
   }
 
   return {
@@ -156,6 +196,7 @@ export function jobStore(database: Database, conversations: Conversations) {
     getJob,
     addOutbox,
     insertOutbox,
+    writePart,
     getOutbox,
     saveJobWithOutbox,
     queueIncoming,
