@@ -1,237 +1,265 @@
+**English** | [Русский](README/README-RUS.md)
+
 # iigorbot
 
-[![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Node.js](https://img.shields.io/badge/Node.js-LTS-339933?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
-[![grammY](https://img.shields.io/badge/grammY-Telegram-229ED9?style=flat-square&logo=telegram&logoColor=white)](https://grammy.dev/)
-[![SQLite](https://img.shields.io/badge/SQLite-WAL-003B57?style=flat-square&logo=sqlite&logoColor=white)](https://sqlite.org/)
-[![llama.cpp](https://img.shields.io/badge/llama.cpp-GGUF-6554C0?style=flat-square)](https://github.com/ggml-org/llama.cpp)
-[![Qwen](https://img.shields.io/badge/Qwen3.5-2B-615CED?style=flat-square)](https://huggingface.co/Qwen/Qwen3.5-2B)
-[![Speaches](https://img.shields.io/badge/Speaches-STT-0F766E?style=flat-square)](https://speaches.ai/)
-[![Zod](https://img.shields.io/badge/Zod-408AFF?style=flat-square&logo=zod&logoColor=white)](https://zod.dev/)
-[![pnpm](https://img.shields.io/badge/pnpm-F69220?style=flat-square&logo=pnpm&logoColor=white)](https://pnpm.io/)
-[![Biome](https://img.shields.io/badge/Biome-60A5FA?style=flat-square&logo=biome&logoColor=white)](https://biomejs.dev/)
-[![Vitest](https://img.shields.io/badge/Vitest-659A41?style=flat-square&logo=vitest&logoColor=white)](https://vitest.dev/)
-[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square&logo=docker&logoColor=white)](https://docs.docker.com/compose/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=flat&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![Node.js](https://img.shields.io/badge/Node.js-LTS-339933?style=flat&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
+[![grammY](https://img.shields.io/badge/grammY-Telegram-229ED9?style=flat&logo=telegram&logoColor=white)](https://grammy.dev/)
+[![SQLite](https://img.shields.io/badge/SQLite-WAL-003B57?style=flat&logo=sqlite&logoColor=white)](https://sqlite.org/)
+[![llama.cpp](https://img.shields.io/badge/llama.cpp-GGUF-6554C0?style=flat)](https://github.com/ggml-org/llama.cpp)
+[![Qwen](https://img.shields.io/badge/Qwen3.5-2B-615CED?style=flat)](https://huggingface.co/Qwen/Qwen3.5-2B)
+[![Speaches](https://img.shields.io/badge/Speaches-STT-0F766E?style=flat)](https://speaches.ai/)
+[![Zod](https://img.shields.io/badge/Zod-408AFF?style=flat&logo=zod&logoColor=white)](https://zod.dev/)
+[![pnpm](https://img.shields.io/badge/pnpm-F69220?style=flat&logo=pnpm&logoColor=white)](https://pnpm.io/)
+[![Biome](https://img.shields.io/badge/Biome-60A5FA?style=flat&logo=biome&logoColor=white)](https://biomejs.dev/)
+[![Vitest](https://img.shields.io/badge/Vitest-659A41?style=flat&logo=vitest&logoColor=white)](https://vitest.dev/)
+[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=flat&logo=docker&logoColor=white)](https://docs.docker.com/compose/)
 
-Персональный AI-ассистент для Telegram с локальной мультимодальной языковой моделью, постоянной памятью и естественным стилем общения.
+A personal AI assistant for Telegram. Local intelligence, persistent memory and natural conversations.
 
-## Возможности
+## Features
 
-- **Telegram** — обычный бот, Business и Inline.
-- **Диалоги** — персональный стиль общения, объединение входящих реплик, короткие последовательные ответы и естественное завершение беседы.
-- **Мультимодальность** — анализ фотографий и распознавание голосовых сообщений.
-- **Инструменты** — поиск в интернете, Wikipedia и перевод через DeepL.
-- **Память** — история последних 10 взаимодействий с изоляцией диалогов.
-- **Управление** — отмена автоответов при ручном вмешательстве владельца, настройки и очистка памяти.
+- ✈️ **Telegram** — Ordinary, Business and Inline modes.
+- 💬 **Natural conversations** — personal style, combined messages and human-like replies.
+- ❤️ **Smart reactions** — contextual emoji reactions with adjustable frequency.
+- 👁️ **Multimodal AI** — image understanding and voice transcription.
+- 🌐 **External tools** — web search, Wikipedia and translation.
+- 🧠 **Persistent memory** — up to 10 recent interactions per conversation.
+- 🎛️ **Personal control** — interactive settings, manual takeover and memory management.
+- 🔒 **Privacy** — local inference, isolated conversations and independent tool permissions.
 
-## Архитектура
+## Architecture
 
-Модульный монолит на TypeScript с отдельным локальным AI-сервисом.
+A modular TypeScript monolith with dedicated local AI and speech recognition services.
 
 ```mermaid
-block-beta
-  columns 2
-  TG("✈ Telegram · Ordinary / Business / Inline"):2
-  space:2
-  GW("Telegram Gateway · grammY / Long Polling / Auth"):2
-  space:2
-  block:APP:2
-    columns 2
-    TITLE("iigorbot · TypeScript"):2
-    CE("💬 Conversation Engine") DE("◇ Decision Engine")
-    JQ("☷ Job Queue") PS("♙ Persona & Style")
-    AP("✓ Access Policy") RD("↗ Response Dispatcher")
-  end
-  space:2
-  block:SERVICES:2
-    columns 2
-    LLM("🧠 llama.cpp · Qwen3.5-2B") DB("▤ SQLite · Memory")
-    STT("🎙 Speaches · Speech-to-Text") TOOLS("🌐 Tavily · Wikipedia · DeepL")
-  end
-  TG --> GW
-  GW --> APP
-  APP <--> SERVICES
-  style TG fill:#229ED9,stroke:#229ED9,color:#ffffff
-  style GW fill:#E6F0FA,stroke:#A9C7E4,color:#183C59
-  style APP fill:transparent,stroke:#94A3B8,stroke-width:1px
-  style TITLE fill:#E6F0FA,stroke:#A9C7E4,color:#183C59
-  style CE fill:#EEF2F6,stroke:#CBD5E1,color:#233247
-  style DE fill:#EEF2F6,stroke:#CBD5E1,color:#233247
-  style JQ fill:#EEF2F6,stroke:#CBD5E1,color:#233247
-  style PS fill:#EEF2F6,stroke:#CBD5E1,color:#233247
-  style AP fill:#EEF2F6,stroke:#CBD5E1,color:#233247
-  style RD fill:#EEF2F6,stroke:#CBD5E1,color:#233247
-  style SERVICES fill:transparent,stroke:#94A3B8,stroke-width:1px
-  style LLM fill:#EDE9FE,stroke:#C4B5FD,color:#443082
-  style DB fill:#DCF5EE,stroke:#99D9C8,color:#14574B
-  style STT fill:#E6F0FA,stroke:#A9C7E4,color:#183C59
-  style TOOLS fill:#EEF2F6,stroke:#CBD5E1,color:#233247
+%%{init: {"flowchart": {"nodeSpacing": 16, "rankSpacing": 24, "padding": 10, "curve": "linear"}}}%%
+flowchart LR
+    TG("Telegram") <--> GW("Gateway")
+    GW <--> APP("iigorbot")
+
+    APP <--> DB("SQLite")
+    APP <--> AI("llama.cpp · Qwen")
+    APP <--> STT("Speaches")
+    APP <--> TOOLS("External Tools")
+
+    classDef blue fill:#E0F0FC,stroke:#A3CBE8,color:#175581
+    classDef neutral fill:#EEF2F6,stroke:#CBD5E1,color:#233247
+    classDef purple fill:#EDE9FE,stroke:#C4B5FD,color:#443082
+    classDef green fill:#DCF5EE,stroke:#99D9C8,color:#14574B
+
+    class TG,GW blue
+    class APP,TOOLS neutral
+    class AI,STT purple
+    class DB green
+
+    linkStyle default stroke:#94A3B8,stroke-width:1px
 ```
 
-| Модуль | Ответственность |
+| Module | Responsibility |
 | --- | --- |
-| `telegram` | Получение обновлений, авторизация, команды, Business, Inline, отправка сообщений |
-| `conversation` | Контекст, состояние диалога, очередь, решение об ответе и отмена |
-| `llm` | Генерация, структурированные ответы и вызов инструментов |
-| `storage` | SQLite, память, задания, outbox и миграции |
-| `media` | Обработка изображений, аудио и распознавание речи |
-| `tools` | Tavily, Wikipedia и DeepL |
-| `config` | Типизированная конфигурация приложения |
+| `telegram` | Updates, authorization, commands and message delivery |
+| `conversation` | Context, message grouping, conversation state and job scheduling |
+| `llm` | Local inference, structured decisions and tool calls |
+| `storage` | Persistent memory, settings, jobs, outbox and migrations |
+| `media` | Image processing and speech recognition |
+| `tools` | Tavily, Wikipedia and DeepL integration |
+| `config` | Typed application configuration |
 
 ## Conversation Engine
 
 ```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 16, "rankSpacing": 22, "padding": 10, "curve": "linear"}}}%%
 flowchart TB
-    A("✈ Входящее сообщение") --> B("Авторизация · нормализация · дедупликация")
-    B --> C("Объединение реплик · очередь")
-    C --> D("Контекст · память · стиль")
-    D --> E("🧠 Локальная модель · медиа · инструменты")
-    E --> F("Проверка решения · права · отмена")
-    F --> G("reply / react / ignore / handoff")
-    G --> H("Сохранение результата · завершение typing")
-    classDef telegram fill:#229ED9,stroke:#229ED9,color:#ffffff
-    classDef core fill:#EEF2F6,stroke:#CBD5E1,color:#233247
-    classDef ai fill:#EDE9FE,stroke:#C4B5FD,color:#443082
-    classDef outcome fill:#DCF5EE,stroke:#99D9C8,color:#14574B
-    class A telegram
-    class B,C,D,F,H core
-    class E ai
-    class G outcome
+    subgraph INPUT["Input & context"]
+        direction LR
+        A("Message") --> B("Validation")
+        B --> C("Queue")
+        C --> D("Context")
+    end
+
+    subgraph OUTPUT["Decision & delivery"]
+        direction LR
+        E("Local AI") --> F("Decision")
+        F --> G("Delivery")
+        G --> H("Persistence")
+    end
+
+    INPUT --> OUTPUT
+
+    classDef blue fill:#E0F0FC,stroke:#A3CBE8,color:#175581
+    classDef neutral fill:#EEF2F6,stroke:#CBD5E1,color:#233247
+    classDef purple fill:#EDE9FE,stroke:#C4B5FD,color:#443082
+    classDef green fill:#DCF5EE,stroke:#99D9C8,color:#14574B
+
+    class A blue
+    class B,C,D,F,G neutral
+    class E purple
+    class H green
+
+    style INPUT fill:transparent,stroke:#94A3B8
+    style OUTPUT fill:transparent,stroke:#94A3B8
+
+    linkStyle default stroke:#94A3B8,stroke-width:1px
 ```
 
-### Состояния диалога
+### Conversation lifecycle
 
 ```mermaid
-flowchart TB
-    I("IDLE · Ожидание") --> A("ACTIVE · Активная беседа")
-    A --> W("WINDING_DOWN · Завершение темы")
-    W --> C("CLOSED · Диалог завершён")
-    C -. Новый содержательный запрос .-> A
-    W -. Продолжение темы .-> A
+%%{init: {"flowchart": {"nodeSpacing": 16, "rankSpacing": 22, "padding": 10, "curve": "linear"}}}%%
+flowchart LR
+    I("IDLE") --> A("ACTIVE")
+    A --> W("WINDING_DOWN")
+    W --> C("CLOSED")
+
+    W -.-> A
+    C -.-> A
+
     classDef neutral fill:#EEF2F6,stroke:#CBD5E1,color:#233247
-    classDef active fill:#E6F0FA,stroke:#A9C7E4,color:#183C59
-    classDef closed fill:#DCF5EE,stroke:#99D9C8,color:#14574B
+    classDef blue fill:#E0F0FC,stroke:#A3CBE8,color:#175581
+    classDef green fill:#DCF5EE,stroke:#99D9C8,color:#14574B
+
     class I,W neutral
-    class A active
-    class C closed
+    class A blue
+    class C green
+
+    linkStyle default stroke:#94A3B8,stroke-width:1px
 ```
 
-| Действие | Поведение |
+| State | Description |
 | --- | --- |
-| `reply` | Отправить одно или несколько коротких сообщений |
-| `react` | Отправить реакцию при наличии соответствующих прав |
-| `ignore` | Завершить обмен репликами без ответа |
-| `handoff` | Передать управление владельцу |
+| `IDLE` | Waiting for a message |
+| `ACTIVE` | Active conversation |
+| `WINDING_DOWN` | Natural conversation closure |
+| `CLOSED` | Conversation completed |
 
-Автоответы учитывают контекст, не продолжают завершённые разговоры без причины и не выдумывают личные факты. В Business-режиме автоматический характер ответа обозначается. Обычный бот и Inline отвечают на явные запросы.
+A meaningful new request reopens the conversation. Manual intervention cancels pending automated actions.
 
-## Технологический стек
+### Decisions
 
-| Компонент | Технология |
+| Action | Behavior |
 | --- | --- |
-| Язык | TypeScript · strict |
+| `reply` | Send one or more short messages |
+| `react` | Add a contextual emoji reaction where supported |
+| `ignore` | End the exchange without a reply |
+| `handoff` | Return control to the owner |
+
+The assistant respects conversational context, avoids unnecessary replies and does not invent personal facts. Automated Business replies are explicitly identified. Ordinary and Inline modes respond to explicit requests.
+
+The default reaction probability is 70% of suitable messages in supported modes.
+
+## Technology Stack
+
+| Component | Technology |
+| --- | --- |
+| Language | TypeScript · strict |
 | Runtime | Node.js LTS |
 | Telegram | grammY · Long Polling |
-| Хранилище | SQLite · WAL |
-| AI inference | llama.cpp |
-| Speech-to-Text | Speaches |
-| Валидация | Zod |
+| Storage | SQLite · WAL |
+| AI inference | llama.cpp · Qwen3.5-2B |
+| Speech recognition | Speaches |
+| External tools | Tavily · Wikipedia · DeepL |
+| Validation | Zod |
 | HTTP | Native Fetch API |
-| Пакетный менеджер | pnpm |
-| Линтинг и форматирование | Biome |
-| Тестирование | Vitest |
-| Деплой | Docker Compose |
+| Package manager | pnpm |
+| Code quality | Biome |
+| Testing | Vitest |
+| Deployment | Docker Compose |
 
 ## AI Engine
 
-| Параметр | Конфигурация |
+| Parameter | Configuration |
 | --- | --- |
-| Модель | Qwen3.5-2B |
-| Квантизация | Q4_K_M |
-| Формат | GGUF |
-| Модальности | Text + Vision |
+| Model | Qwen3.5-2B |
+| Quantization | Q4_K_M |
+| Format | GGUF |
+| Modalities | Text + Vision |
+| Vision projector | Q8_0 |
 | Inference | llama.cpp · CPU |
-| Контекст | 4096 токенов |
-| CPU-потоки | 2 |
-| Параллельные генерации | 1 |
+| Context window | 4096 tokens |
+| CPU threads | 2 |
+| Parallel generations | 1 |
 | Thinking | Disabled |
-| Лимит RAM | 3,2 ГиБ |
+| RAM limit | 3.2 GiB |
 | API | OpenAI-compatible |
 
-Локальная генерация используется по умолчанию. Внешние инструменты имеют независимые разрешения. Изображения обрабатываются через совместимый vision projector Q8_0.
+Local inference is the default. External tools have independent access permissions.
 
-## Структура проекта
+## Project Structure
 
 ```text
 iigorbot/
 ├── src/
-│   ├── telegram/
-│   ├── conversation/
-│   ├── llm/
-│   ├── storage/
-│   ├── media/
-│   ├── tools/
 │   ├── config/
+│   ├── storage/
+│   ├── telegram/
+│   ├── application.ts
+│   ├── constants.ts
+│   ├── interactions.ts
+│   ├── preferences.ts
+│   ├── probability.ts
 │   └── main.ts
-├── prompts/
 ├── tests/
-│   ├── unit/
 │   ├── integration/
-│   └── evals/
-├── deploy/
-├── docs/
-├── AGENTS.md
-├── README.md
-├── package.json
-├── tsconfig.json
-├── pnpm-lock.yaml
+│   ├── unit/
+│   └── config-fixture.ts
+├── README/
+│   └── README-RUS.md
 ├── .env.example
-└── .gitignore
+├── .gitignore
+├── .nvmrc
+├── biome.json
+├── package.json
+├── pnpm-lock.yaml
+├── tsconfig.json
+├── tsconfig.test.json
+├── vitest.config.ts
+└── README.md
 ```
 
 ## Roadmap
 
 ### 01 · Foundation
 
-- [x] Инициализация TypeScript-проекта и Git
-- [x] Конфигурация pnpm, Biome и Vitest
-- [x] Настройки приложения и управление секретами
-- [x] SQLite, миграции и постоянное хранилище
+- [x] TypeScript project and Git initialization
+- [x] pnpm, Biome and Vitest configuration
+- [x] Application configuration and secrets management
+- [x] SQLite, migrations and persistent storage
 
 ### 02 · Telegram & Conversation
 
-- [x] Long Polling, авторизация и дедупликация обновлений
-- [x] Обычный бот, Business и Inline
-- [x] Команды `/start`, `/settings`, `/transcribe` и очистка памяти
-- [ ] Очередь, объединение реплик и последовательная отправка
-- [ ] Состояния диалога, typing и ручное управление
-- [ ] Восстановление заданий и уведомления об ошибках
+- [x] Long Polling, authorization and update deduplication
+- [x] Ordinary, Business and Inline modes
+- [x] `/start`, `/settings`, `/transcribe` and memory management
+- [ ] Job queue, message grouping and sequential delivery
+- [ ] Conversation lifecycle, typing and manual control
+- [ ] Job recovery and error notifications
 
 ### 03 · AI & Tools
 
-- [ ] Интеграция Qwen3.5-2B через llama.cpp
-- [ ] Persona, стиль общения и структурированные решения
-- [ ] Контекст диалога и изоляция памяти
-- [ ] Анализ фотографий через локальную модель и транскрибация голосовых через Speaches
-- [ ] Интеграция Tavily, Wikipedia и DeepL
-- [ ] Проверка качества ответов, русского STT, vision и ресурсных лимитов
+- [ ] Qwen3.5-2B integration through llama.cpp
+- [ ] Persona, communication style and structured decisions
+- [ ] Conversation context and memory isolation
+- [ ] Local image understanding and voice transcription through Speaches
+- [ ] Tavily, Wikipedia and DeepL integration
+- [ ] Response quality, Russian STT, vision and resource limits
 
 ### 04 · Testing
 
-- [ ] Unit и integration тесты
-- [ ] Проверка всех режимов Telegram
-- [ ] Проверка завершения разговоров и отмены автоответов
-- [ ] Проверка безопасности, повторных обновлений и восстановления данных
+- [ ] Unit and integration tests
+- [ ] All Telegram modes
+- [ ] Conversation closure and automated reply cancellation
+- [ ] Security, duplicate updates and data recovery
 
 ### 05 · Deployment
 
-- [ ] Docker Compose и ресурсные лимиты
-- [ ] Закрытая сеть AI-сервисов и health checks
-- [ ] Развёртывание тестового экземпляра
-- [ ] Резервное копирование и проверка восстановления
+- [ ] Docker Compose and resource limits
+- [ ] Private AI service network and health checks
+- [ ] Test instance deployment
+- [ ] Backup and recovery verification
 
 ### 06 · Release
 
-- [ ] Проверка готовности production-конфигурации
-- [ ] Запуск iigorbot на сервере
-- [ ] Проверка стабильности и доставки сообщений
+- [ ] Production configuration readiness
+- [ ] Server deployment
+- [ ] Stability and message delivery verification
