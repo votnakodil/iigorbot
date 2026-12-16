@@ -8,6 +8,7 @@ import { DAY_MS, JOB_ERROR, JOB_TYPE, MAX_GROUP_SIZE } from "../../src/constants
 import { dispatch } from "../../src/conversation/dispatcher.ts";
 import { type Processor, ProcessorFailure, type Task, validateResult } from "../../src/conversation/processor.ts";
 import { startQueue } from "../../src/conversation/queue.ts";
+import { createTextProcessors } from "../../src/llm/processor.ts";
 import { DEFAULT_POLICY } from "../../src/preferences.ts";
 import { type ConversationIdentity, Storage } from "../../src/storage/index.ts";
 import { migrate, migrations } from "../../src/storage/migrations.ts";
@@ -1938,4 +1939,93 @@ test("reconciles an uncertain part of a ready reply without dispatching its tail
   expect(queue.takePart(DELIVERY_TIME, [])).toEqual({ skip: true });
   expect(storage.getOutbox(task.id).map((part) => part.state)).toEqual(["uncertain", "cancelled"]);
   expect(storage.getJob(task.id)?.status).toBe("uncertain");
+});
+
+const ai = createTextProcessors({ apiUrl: "http://iigorbot-ai:8080/v1", modelId: "Qwen3.5-2B", contextTokens: 4096, timeoutMs: 120000 });
+
+function completionResponse() {
+  return Response.json({ model: "Qwen3.5-2B", choices: [{ message: { role: "assistant", content: "готово" }, finish_reason: "stop" }] });
+}
+
+test("one generation per merged group, only Queue retries after 2 and 8 seconds", async () => {
+  using request = vi
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(new Response(null, { status: 429 }))
+    .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockResolvedValueOnce(completionResponse());
+  incoming(1);
+  incoming(2, 100);
+  const sendMessage = vi.fn(async (_: unknown, text: string) => ({ message_id: 100, chat: { id: 100 }, text }));
+  launch(ai.ordinary_text, 1, { ...idle, sendMessage });
+  await vi.advanceTimersByTimeAsync(1100);
+  expect(request).toHaveBeenCalledOnce();
+  expect(JSON.parse(String(request.mock.calls[0]?.[1]?.body)).messages[1].content).toBe("1\n2");
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(request).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(8000);
+  expect(request).toHaveBeenCalledTimes(3);
+  expect(sendMessage).toHaveBeenCalledOnce();
+  expect(storage.getJob(key(1))).toMatchObject({ attempt: 3, status: "sent" });
+  expect(storage.getOutbox(key(1))).toMatchObject([{ content: "готово", state: "sent" }]);
+});
+
+test("clearing a chat aborts AI and fences a late HTTP reply", async () => {
+  const pending = Promise.withResolvers<Response>();
+  using request = vi.spyOn(globalThis, "fetch").mockReturnValue(pending.promise);
+  incoming(1);
+  const id = key(1);
+  launch(ai.ordinary_text);
+  await vi.advanceTimersByTimeAsync(1100);
+  storage.clearHistory(chat());
+  worker?.wake();
+  await vi.advanceTimersByTimeAsync(10);
+  expect(request.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+  pending.resolve(completionResponse());
+  await vi.advanceTimersByTimeAsync(12000);
+  expect(request).toHaveBeenCalledOnce();
+  expect(storage.getOutbox(id)).toEqual([]);
+});
+
+test("recovery sends a stored AI reply without regenerating", async () => {
+  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse());
+  incoming(1);
+  const task = reserve();
+  const output = await ai.ordinary_text(task, signal);
+  storage.queue(options).complete(task, validateResult(task, output), base + 1000);
+  restart();
+  const sendMessage = vi.fn(async (_: unknown, text: string) => ({ message_id: 100, chat: { id: 100 }, text }));
+  launch(ai.ordinary_text, 1, { ...idle, sendMessage });
+  await vi.advanceTimersByTimeAsync(1500);
+  expect(sendMessage).toHaveBeenCalledOnce();
+  expect(request).toHaveBeenCalledOnce();
+  expect(storage.getJob(task.id)?.status).toBe("sent");
+});
+
+test("application routes merged updates through the default AI processor and mocked transport", async () => {
+  using request = vi.spyOn(globalThis, "fetch").mockResolvedValue(completionResponse());
+  const controller = new AbortController();
+  const pending = Promise.withResolvers<unknown[]>();
+  const getUpdates = vi
+    .fn()
+    .mockResolvedValueOnce([message(1), message(2)])
+    .mockResolvedValueOnce([])
+    .mockReturnValue(pending.promise);
+  const sendMessage = vi.fn(async (_: unknown, text: string) => ({ message_id: 100, chat: { id: 100 }, text }));
+  const environment = { ...validEnvironment, AI_API_URL: "http://iigorbot-ai:8080/v1", AI_MODEL_ID: "Qwen3.5-2B", TELEGRAM_OWNER_USER_ID: "100", SQLITE_PATH: path };
+  const running = runApplication({ environment, signal: controller.signal, transportFactory: () => ({ getMe, getUpdates, sendMessage }), log: () => {} });
+  await vi.advanceTimersByTimeAsync(1200);
+  controller.abort();
+  pending.resolve([]);
+  expect(await running).toBe(0);
+  expect(request).toHaveBeenCalledOnce();
+  expect(sendMessage).toHaveBeenCalledOnce();
+  expect(storage.getOutbox(key(1))).toMatchObject([{ state: "sent", content: "готово" }]);
+});
+
+test("a misrouted voice task never reaches the text model", async () => {
+  using request = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected HTTP"));
+  incoming(1);
+  const task: Task = { ...reserve(), type: JOB_TYPE.TRANSCRIBE, audio: { kind: "voice", messageId: "1", file_id: "synthetic" } };
+  await expect(ai.ordinary_text(task, signal)).rejects.toMatchObject({ code: JOB_ERROR.INVALID });
+  expect(request).not.toHaveBeenCalled();
 });

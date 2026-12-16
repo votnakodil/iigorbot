@@ -1,7 +1,7 @@
 import type { AdminPolicy, Preferences } from "../preferences.ts";
 
 export const MESSAGE = {
-  WELCOME: "Привет! Я iigorbot. Управляйте диалогами, реакциями и памятью. AI и распознавание аудио будут подключены позднее.",
+  WELCOME: "Привет! Я iigorbot. Управляйте диалогами, реакциями и памятью. Распознавание аудио будет подключено позднее.",
   MENU_CLOSED: "Меню закрыто.",
   DIALOG_UNAVAILABLE: "Диалог недоступен.",
   UNAVAILABLE: "Недоступно.",

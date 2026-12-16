@@ -159,7 +159,7 @@ iigorbot/
 
 ### 03 · AI & Tools
 
-- [ ] Qwen3.5-2B integration through llama.cpp
+- [x] Qwen3.5-2B integration through llama.cpp
 - [ ] Persona, communication style and structured decisions
 - [ ] Conversation context and memory isolation
 - [ ] Local image understanding and voice transcription through Speaches
