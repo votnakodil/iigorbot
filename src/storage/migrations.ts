@@ -196,12 +196,7 @@ export function atomic<T>(database: Database, action: () => T): T {
   database.exec("BEGIN IMMEDIATE");
   try {
     const result = action();
-    if (
-      result !== null &&
-      (typeof result === "object" || typeof result === "function") &&
-      "then" in result &&
-      typeof result.then === "function"
-    ) {
+    if (result !== null && (typeof result === "object" || typeof result === "function") && "then" in result && typeof result.then === "function") {
       throw new Error("Async storage transaction");
     }
     database.exec("COMMIT");

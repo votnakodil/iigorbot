@@ -1,15 +1,32 @@
+import type { InlineQueryResultArticle } from "grammy/types";
 import { z as zod } from "zod";
+import { POLLING_RECOVERY_MS, RESPONSE } from "../constants.ts";
 import type { Storage } from "../storage/index.ts";
-import { request, TelegramFailure, type TelegramTransport } from "./api.ts";
-import { type AdminPolicy, defaultPolicy } from "./commands.ts";
+import { type PollingRequest, request, TelegramFailure, type TelegramTransport } from "./api.ts";
+import { type AdminPolicy, DEFAULT_POLICY } from "./commands.ts";
+import { ACTION_TIMEOUT_MS, POLL_LIMIT, POLL_TIMEOUT_SECONDS, PRIVATE_CHAT } from "./constants.ts";
 import type { InlineAction } from "./events.ts";
-import { allowedUpdates, botIdentity, normalizeBatch } from "./normalize.ts";
+import { MESSAGE } from "./messages.ts";
+import { ALLOWED_UPDATES, botIdentity, normalizeBatch } from "./normalize.ts";
 
-// Telegram retains updates for at most 24 hours and may reset IDs after 7 days.
-// Five days since receipt leaves a full day of safety before even a late update
-// could reach the reset boundary. Old unconfirmed updates have already expired.
-const recoveryAge = 5 * 86400000;
 const activeBots = new Set<string>();
+
+const adminMessage = zod.object({
+  message_id: zod.int().positive(),
+  chat: zod.object({ id: zod.int(), type: zod.literal(PRIVATE_CHAT) }),
+});
+
+function inlineArticle(resultId: string): InlineQueryResultArticle {
+  const button = { text: MESSAGE.WAIT, callback_data: resultId };
+
+  return {
+    type: "article",
+    id: resultId,
+    title: MESSAGE.ASK,
+    input_message_content: { message_text: MESSAGE.PREPARING },
+    reply_markup: { inline_keyboard: [[button]] },
+  };
+}
 
 type GatewayDependencies = {
   storage: Storage;
@@ -23,6 +40,7 @@ type GatewayDependencies = {
 export class TelegramGateway {
   #active = false;
   private readonly dependencies: GatewayDependencies;
+
   constructor(dependencies: GatewayDependencies) {
     this.dependencies = dependencies;
   }
@@ -31,68 +49,69 @@ export class TelegramGateway {
     if (this.#active) {
       throw new TelegramFailure("poller already active");
     }
+
     this.#active = true;
-    const {
-      storage,
-      transport,
-      ownerId,
-      policy = defaultPolicy,
-      now = Date.now,
-      log = () => {},
-    } = this.dependencies;
+    const { storage, transport, ownerId, policy = DEFAULT_POLICY, now = Date.now, log = () => {} } = this.dependencies;
     let activeBot: string | undefined;
     try {
-      const me = botIdentity.safeParse(await request(() => transport.getMe(signal), signal, log));
+      const response = await request(() => transport.getMe(signal), signal, log);
+      const me = botIdentity.safeParse(response);
+
       if (!me.success) {
         throw new TelegramFailure("invalid getMe");
       }
+
       const botId = String(me.data.id);
+
       if (activeBots.has(botId)) {
         throw new TelegramFailure("poller already active");
       }
+
       activeBots.add(botId);
       activeBot = botId;
       log("telegram polling initialized");
+
       while (!signal.aborted) {
         const cursor = storage.getCursor(botId);
         const time = now();
         if (cursor && time < cursor.updated_at) {
           throw new TelegramFailure("clock moved backwards");
         }
-        let recover = cursor !== undefined && time - cursor.updated_at >= recoveryAge;
+
+        let recover = cursor !== undefined && time - cursor.updated_at >= POLLING_RECOVERY_MS;
         const offset = cursor && !recover ? Number(cursor.last_committed_offset) : undefined;
         if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) {
           throw new TelegramFailure("invalid polling offset");
         }
+
         // Recompute offset before every retry: a prolonged failure may cross the recovery boundary.
-        const raw = await request(
-          () => {
-            const fresh = now();
-            if (cursor && fresh < cursor.updated_at) {
-              throw new TelegramFailure("clock moved backwards");
-            }
-            recover = cursor !== undefined && fresh - cursor.updated_at >= recoveryAge;
-            return transport.getUpdates(
-              {
-                timeout: 30,
-                limit: 100,
-                allowed_updates: allowedUpdates,
-                ...(offset === undefined || recover ? {} : { offset }),
-              },
-              signal,
-            );
-          },
-          signal,
-          log,
-        );
+        const poll = () => {
+          const fresh = now();
+
+          if (cursor && fresh < cursor.updated_at) {
+            throw new TelegramFailure("clock moved backwards");
+          }
+
+          recover = cursor !== undefined && fresh - cursor.updated_at >= POLLING_RECOVERY_MS;
+          const options: PollingRequest = { timeout: POLL_TIMEOUT_SECONDS, limit: POLL_LIMIT, allowed_updates: ALLOWED_UPDATES };
+          if (offset !== undefined && !recover) {
+            options.offset = offset;
+          }
+
+          return transport.getUpdates(options, signal);
+        };
+
+        const raw = await request(poll, signal, log);
         if (signal.aborted) {
           break;
         }
+
         const receivedAt = now();
         const batch = normalizeBatch(raw, botId, ownerId, receivedAt, me.data.username);
         if (batch.length === 0) {
           continue;
         }
+
         // Whether the successful call omitted its offset must be determined at request time.
         const actions: InlineAction[] = [];
         storage.commitUpdates(botId, cursor?.last_committed_offset, batch, receivedAt, {
@@ -101,87 +120,25 @@ export class TelegramGateway {
           actions,
           policy,
         });
+
         for (const action of actions) {
           if (signal.aborted) {
             break;
           }
+
           try {
-            const actionSignal = AbortSignal.any([signal, AbortSignal.timeout(10000)]);
-            if (action.kind === "admin_send" || action.kind === "admin_edit") {
-              if (action.ownerId !== ownerId) {
-                continue;
-              }
-              if (action.kind === "admin_send") {
-                const response = await transport.sendAdminMessage?.(
-                  ownerId,
-                  action.text,
-                  action.keyboard,
-                  actionSignal,
-                );
-                const message = zod
-                  .object({
-                    message_id: zod.int().positive(),
-                    chat: zod.object({ id: zod.int(), type: zod.literal("private") }),
-                  })
-                  .safeParse(response);
-                if (action.token && message.success && String(message.data.chat.id) === ownerId) {
-                  storage.bindAdminMenu(
-                    botId,
-                    ownerId,
-                    action.token,
-                    String(message.data.message_id),
-                  );
-                }
-              } else if (action.messageId) {
-                await transport.editAdminMessage?.(
-                  ownerId,
-                  Number(action.messageId),
-                  action.text,
-                  action.keyboard,
-                  actionSignal,
-                );
-              }
-            } else if (action.kind === "answer") {
-              await transport.answerInlineQuery?.(
-                action.queryId,
-                action.resultId
-                  ? [
-                      {
-                        type: "article",
-                        id: action.resultId,
-                        title: "Спросить AI-ассистента",
-                        input_message_content: {
-                          message_text: "⏳ Готовлю ответ…",
-                        },
-                        reply_markup: {
-                          inline_keyboard: [
-                            [
-                              {
-                                text: "Ожидайте ответ",
-                                callback_data: action.resultId,
-                              },
-                            ],
-                          ],
-                        },
-                      },
-                    ]
-                  : [],
-                actionSignal,
-              );
-            } else if (action.kind === "callback") {
-              await transport.answerCallbackQuery?.(action.callbackId, actionSignal);
-            }
+            const actionSignal = AbortSignal.any([signal, AbortSignal.timeout(ACTION_TIMEOUT_MS)]);
+            await this.respond(botId, action, actionSignal);
           } catch {
             log("telegram inline action failed or expired");
           }
         }
+
         log(`telegram updates committed count=${batch.length}`);
       }
     } catch (error) {
       if (!signal.aborted) {
-        throw error instanceof TelegramFailure
-          ? error
-          : new TelegramFailure("invalid update or storage failure");
+        throw error instanceof TelegramFailure ? error : new TelegramFailure("invalid update or storage failure");
       }
     } finally {
       if (activeBot !== undefined) {
@@ -189,6 +146,39 @@ export class TelegramGateway {
       }
       this.#active = false;
       log("telegram polling stopped");
+    }
+  }
+
+  private async respond(botId: string, action: InlineAction, signal: AbortSignal) {
+    const { transport, ownerId, storage } = this.dependencies;
+
+    if (action.kind === RESPONSE.CALLBACK) {
+      await transport.answerCallbackQuery?.(action.callbackId, signal);
+      return;
+    }
+
+    if (action.kind === RESPONSE.ANSWER) {
+      const results = action.resultId ? [inlineArticle(action.resultId)] : [];
+      await transport.answerInlineQuery?.(action.queryId, results, signal);
+      return;
+    }
+
+    if (action.ownerId !== ownerId) {
+      return;
+    }
+
+    if (action.kind === RESPONSE.ADMIN_EDIT) {
+      if (action.messageId) {
+        await transport.editAdminMessage?.(ownerId, Number(action.messageId), action.text, action.keyboard, signal);
+      }
+      return;
+    }
+
+    const response = await transport.sendAdminMessage?.(ownerId, action.text, action.keyboard, signal);
+    const message = adminMessage.safeParse(response);
+
+    if (action.token && message.success && String(message.data.chat.id) === ownerId) {
+      storage.bindAdminMenu(botId, ownerId, action.token, String(message.data.message_id));
     }
   }
 }

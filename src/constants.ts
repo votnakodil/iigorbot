@@ -1,0 +1,56 @@
+export const SECOND_MS = 1_000;
+export const MINUTE_MS = 60 * SECOND_MS;
+export const DAY_MS = 24 * 60 * MINUTE_MS;
+
+// Allow one day for late updates before Telegram may reset IDs after seven idle days.
+export const POLLING_RECOVERY_MS = 5 * DAY_MS;
+export const DEFAULT_REACTIONS_ENABLED = true;
+export const MAX_INTERACTIONS = 10;
+export const DEFAULT_REACTION_PROBABILITY = 0.7;
+export const DIALOG_PAGE_SIZE = 6;
+
+export const CONVERSATION_MODE = { ORDINARY: "ordinary", BUSINESS: "business", INLINE: "inline" } as const;
+export const CONVERSATION_STATE = { IDLE: "idle", ACTIVE: "active", WINDING_DOWN: "winding_down", CLOSED: "closed" } as const;
+export const MESSAGE_ROLE = { USER: "user", ASSISTANT: "assistant", SYSTEM: "system", TOOL: "tool" } as const;
+export const MESSAGE_DIRECTION = { INCOMING: "incoming", MANUAL: "manual", BOT: "bot" } as const;
+
+export type MessageDirection = (typeof MESSAGE_DIRECTION)[keyof typeof MESSAGE_DIRECTION];
+
+export const JOB_TYPE = { ORDINARY: "ordinary_text", BUSINESS: "business_text", INLINE: "inline_text", TRANSCRIBE: "transcribe" } as const;
+export const JOB_STATUS = {
+  QUEUED: "queued",
+  RUNNING: "running",
+  READY: "ready",
+  SENDING: "sending",
+  SENT: "sent",
+  UNCERTAIN: "uncertain",
+  CANCELLED: "cancelled",
+  DEAD: "dead",
+} as const;
+
+export const OUTBOX_STATE = {
+  PENDING: "pending",
+  SENDING: JOB_STATUS.SENDING,
+  SENT: JOB_STATUS.SENT,
+  CANCELLED: JOB_STATUS.CANCELLED,
+  UNCERTAIN: JOB_STATUS.UNCERTAIN,
+} as const;
+
+export const COMMAND_STATUS = { PENDING: "pending", CLAIMED: "claimed", CANCELLED: "cancelled", EXPIRED: "expired" } as const;
+
+export const UPDATE_DISPOSITION = { ACCEPTED: "accepted", DENIED: "denied", INVALID: "invalid", UNSUPPORTED: "unsupported", COMMAND: "command" } as const;
+
+export const EVENT = {
+  CONNECTION: "connection",
+  BUSINESS: "business",
+  DELETE: "delete",
+  INLINE_QUERY: "inline_query",
+  INLINE_SELECTION: "inline_selection",
+  CALLBACK: "callback",
+  COMMAND: "command",
+  AUDIO: "audio",
+  ORDINARY_CALLBACK: "ordinary_callback",
+} as const;
+
+export const RESPONSE = { ANSWER: "answer", CALLBACK: "callback", ADMIN_SEND: "admin_send", ADMIN_EDIT: "admin_edit" } as const;
+export const TOOL = { TAVILY: "tavily", WIKIPEDIA: "wikipedia", DEEPL: "deepl" } as const;

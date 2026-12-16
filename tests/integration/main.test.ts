@@ -28,6 +28,7 @@ function run(environment: NodeJS.ProcessEnv, cwd?: string) {
 
 test("initializes with synthetic configuration", () => {
   const result = run(validEnvironment);
+
   expect(result.status).toBe(0);
   expect(result.stdout).toContain("iigorbot initialized");
   expect(result.stderr).not.toContain(validEnvironment.TELEGRAM_BOT_TOKEN);
@@ -38,6 +39,7 @@ test("exits nonzero on missing configuration", () => {
   vi.stubEnv("TELEGRAM_BOT_TOKEN", validEnvironment.TELEGRAM_BOT_TOKEN);
   try {
     const result = run({});
+
     expect(result.status).toBe(1);
     expect(result.stdout).toBe("");
     expect(result.stderr).toContain("TELEGRAM_BOT_TOKEN");

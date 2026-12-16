@@ -21,6 +21,7 @@ describe("loadConfig", () => {
       CONVERSATION_MERGE_MAX_WAIT_MS: "2000",
       CONVERSATION_MAX_HEAVY_OPERATIONS: "2",
     });
+
     expect(config).toEqual({
       application: { environment: "test", logLevel: "debug" },
       telegram: {
@@ -88,14 +89,7 @@ describe("loadConfig", () => {
     expect(config.conversation.maxHeavyOperations).toBe(limit);
   });
 
-  test.each([
-    "TELEGRAM_BOT_TOKEN",
-    "TELEGRAM_OWNER_USER_ID",
-    "AI_API_URL",
-    "AI_MODEL_ID",
-    "STT_API_URL",
-    "STT_MODEL_ID",
-  ])("requires %s", (name) => {
+  test.each(["TELEGRAM_BOT_TOKEN", "TELEGRAM_OWNER_USER_ID", "AI_API_URL", "AI_MODEL_ID", "STT_API_URL", "STT_MODEL_ID"])("requires %s", (name) => {
     expect(() => loadConfig({ ...validEnvironment, [name]: undefined })).toThrow(name);
   });
 
@@ -166,12 +160,8 @@ describe("loadConfig", () => {
   });
 
   test("does not consult process.env or retain configuration between calls", () => {
-    expect(loadConfig(validEnvironment).telegram.ownerUserId).toBe(
-      validEnvironment.TELEGRAM_OWNER_USER_ID,
-    );
-    expect(
-      loadConfig({ ...validEnvironment, TELEGRAM_OWNER_USER_ID: "123" }).telegram.ownerUserId,
-    ).toBe("123");
+    expect(loadConfig(validEnvironment).telegram.ownerUserId).toBe(validEnvironment.TELEGRAM_OWNER_USER_ID);
+    expect(loadConfig({ ...validEnvironment, TELEGRAM_OWNER_USER_ID: "123" }).telegram.ownerUserId).toBe("123");
     expect(() => loadConfig({})).toThrow(ConfigurationError);
   });
 

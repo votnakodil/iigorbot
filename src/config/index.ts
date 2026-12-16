@@ -1,4 +1,5 @@
 import { z as zod } from "zod";
+import { DEFAULT_REACTION_PROBABILITY, DEFAULT_REACTIONS_ENABLED, MAX_INTERACTIONS, MINUTE_MS, SECOND_MS } from "../constants.ts";
 
 const nonEmpty = zod.string().trim().min(1);
 const optionalKey = zod
@@ -20,37 +21,37 @@ function integer(min: number, max: number) {
   return zod.string().regex(/^\d+$/).transform(Number).pipe(zod.int().min(min).max(max));
 }
 
+const serviceTimeout = integer(1, 10 * MINUTE_MS).default(2 * MINUTE_MS);
+
 const environmentSchema = zod
   .object({
     NODE_ENV: zod.enum(["development", "test", "production"]).default("development"),
-    LOG_LEVEL: zod
-      .enum(["trace", "debug", "info", "warn", "error", "fatal", "silent"])
-      .default("info"),
+    LOG_LEVEL: zod.enum(["trace", "debug", "info", "warn", "error", "fatal", "silent"]).default("info"),
     TELEGRAM_BOT_TOKEN: zod.string().regex(/^[1-9]\d*:[A-Za-z0-9_-]+$/),
     TELEGRAM_OWNER_USER_ID: zod.string().regex(/^[1-9]\d*$/),
     SQLITE_PATH: nonEmpty.default("./data/iigorbot.sqlite"),
     AI_API_URL: httpUrl,
     AI_MODEL_ID: nonEmpty,
     AI_CONTEXT_TOKENS: integer(1, 4096).default(4096),
-    AI_TIMEOUT_MS: integer(1, 600000).default(120000),
+    AI_TIMEOUT_MS: serviceTimeout,
     STT_API_URL: httpUrl,
     STT_MODEL_ID: nonEmpty,
-    STT_TIMEOUT_MS: integer(1, 600000).default(120000),
+    STT_TIMEOUT_MS: serviceTimeout,
     TAVILY_ENABLED: enabled.default(false),
     TAVILY_API_KEY: optionalKey,
     WIKIPEDIA_ENABLED: enabled.default(false),
     DEEPL_ENABLED: enabled.default(false),
     DEEPL_API_KEY: optionalKey,
-    CONVERSATION_MAX_INTERACTIONS: integer(1, 10).default(10),
-    CONVERSATION_MERGE_WINDOW_MS: integer(1, 60000).default(1000),
-    CONVERSATION_MERGE_MAX_WAIT_MS: integer(1, 60000).default(5000),
-    CONVERSATION_REACTIONS_ENABLED: enabled.default(true),
+    CONVERSATION_MAX_INTERACTIONS: integer(1, MAX_INTERACTIONS).default(MAX_INTERACTIONS),
+    CONVERSATION_MERGE_WINDOW_MS: integer(1, MINUTE_MS).default(SECOND_MS),
+    CONVERSATION_MERGE_MAX_WAIT_MS: integer(1, MINUTE_MS).default(5 * SECOND_MS),
+    CONVERSATION_REACTIONS_ENABLED: enabled.default(DEFAULT_REACTIONS_ENABLED),
     CONVERSATION_REACTION_PROBABILITY: zod
       .string()
       .regex(/^(?:0(?:\.\d+)?|1(?:\.0+)?)$/)
       .transform(Number)
       .pipe(zod.number().min(0).max(1))
-      .default(0.7),
+      .default(DEFAULT_REACTION_PROBABILITY),
     CONVERSATION_MAX_HEAVY_OPERATIONS: integer(1, 32).default(1),
   })
   .refine((env) => !env.TAVILY_ENABLED || !!env.TAVILY_API_KEY, {

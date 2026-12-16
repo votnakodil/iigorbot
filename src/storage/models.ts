@@ -1,36 +1,29 @@
 import { z as zod } from "zod";
+import { CONVERSATION_MODE, CONVERSATION_STATE, JOB_STATUS, MESSAGE_ROLE, OUTBOX_STATE, TOOL } from "../constants.ts";
 
 const id = zod.string().min(1);
 const uint = zod.int().nonnegative();
 const nullableId = id.nullable();
 const json = zod.json();
 const jsonObject = zod.record(zod.string(), json);
-const jsonText = zod
-  .string()
-  .transform((value): unknown => JSON.parse(value))
-  .pipe(json);
-const jsonObjectText = zod
-  .string()
-  .transform((value): unknown => JSON.parse(value))
-  .pipe(jsonObject);
+const parsedJson = zod.string().transform((value): unknown => JSON.parse(value));
+const jsonText = parsedJson.pipe(json);
+const jsonObjectText = parsedJson.pipe(jsonObject);
 const bool = zod.union([zod.literal(0), zod.literal(1)]).transform((value) => value === 1);
 
 export const conversationIdentity = zod
   .object({
     bot_id: id,
-    mode: zod.enum(["ordinary", "business", "inline"]),
+    mode: zod.enum(CONVERSATION_MODE),
     connection_id: zod.string(),
     scope_id: id,
   })
-  .refine((identity) =>
-    identity.mode === "business"
-      ? identity.connection_id.length > 0
-      : identity.connection_id === "",
-  );
+  .refine((identity) => (identity.mode === CONVERSATION_MODE.BUSINESS ? identity.connection_id.length > 0 : identity.connection_id === ""));
 export type ConversationIdentity = zod.infer<typeof conversationIdentity>;
+
 export const conversationRow = conversationIdentity.safeExtend({
   id,
-  state: zod.enum(["idle", "active", "winding_down", "closed"]),
+  state: zod.enum(CONVERSATION_STATE),
   generation: uint,
   manual_until: uint.nullable(),
   updated_at: uint,
@@ -39,7 +32,7 @@ export type Conversation = zod.infer<typeof conversationRow>;
 
 export const messageInput = zod.object({
   conversation_id: id,
-  role: zod.enum(["user", "assistant", "system", "tool"]),
+  role: zod.enum(MESSAGE_ROLE),
   source_update_id: nullableId,
   source_message_id: nullableId,
   content: zod.string(),
@@ -57,6 +50,7 @@ export const updateInput = zod.object({
   disposition: id,
 });
 export type UpdateInput = zod.infer<typeof updateInput>;
+
 export const cursorRow = zod.object({
   epoch: uint,
   bot_id: id,
@@ -70,16 +64,7 @@ export const jobInput = zod.object({
   generation: uint,
   type: id,
   payload: json,
-  status: zod.enum([
-    "queued",
-    "running",
-    "ready",
-    "sending",
-    "sent",
-    "uncertain",
-    "cancelled",
-    "dead",
-  ]),
+  status: zod.enum(JOB_STATUS),
   attempt: uint,
   not_before: uint,
   lease_until: uint.nullable(),
@@ -97,7 +82,7 @@ export const outboxInput = zod.object({
   part: uint,
   destination: conversationIdentity,
   content: zod.string(),
-  state: zod.enum(["pending", "sending", "sent", "cancelled", "uncertain"]),
+  state: zod.enum(OUTBOX_STATE),
   attempts: uint,
   telegram_message_id: nullableId,
   sent_at: uint.nullable(),
@@ -109,9 +94,9 @@ export const outboxRow = outboxInput.extend({
 });
 
 const toolPolicy = zod.strictObject({
-  tavily: zod.boolean(),
-  wikipedia: zod.boolean(),
-  deepl: zod.boolean(),
+  [TOOL.TAVILY]: zod.boolean(),
+  [TOOL.WIKIPEDIA]: zod.boolean(),
+  [TOOL.DEEPL]: zod.boolean(),
 });
 export const settingsInput = zod.object({
   conversation_id: id,

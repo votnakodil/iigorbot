@@ -11,7 +11,9 @@
   "linter": {
     "rules": {
       "preset": "recommended",
-      "style": { "useBlockStatements": "error" }
+      "style": {
+        "useBlockStatements": "error"
+      }
     }
   },
   "assist": {
@@ -19,6 +21,11 @@
       "source": {
         "organizeImports": "on"
       }
+    }
+  },
+  "javascript": {
+    "formatter": {
+      "lineWidth": 200
     }
   }
 }

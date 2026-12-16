@@ -1,10 +1,15 @@
+import { CONVERSATION_MODE } from "../constants.ts";
+import type { AdminPolicy } from "../preferences.ts";
 import type { ConversationIdentity, Storage } from "../storage/index.ts";
 import { type ResponseTransport, validReaction } from "./api.ts";
 
+type ReactionTransport = Pick<ResponseTransport, "setMessageReaction">;
+type ReactionPolicy = Pick<AdminPolicy, "reactionsEnabled" | "reactionProbability">;
+
 export async function reactToOrdinaryMessage(
   storage: Storage,
-  transport: Pick<ResponseTransport, "setMessageReaction">,
-  policy: { reactionsEnabled: boolean; reactionProbability: number },
+  transport: ReactionTransport,
+  policy: ReactionPolicy,
   ownerId: string,
   identity: ConversationIdentity,
   messageId: string,
@@ -12,17 +17,17 @@ export async function reactToOrdinaryMessage(
   emoji: unknown,
   signal: AbortSignal,
 ) {
-  if (
-    signal.aborted ||
-    !policy.reactionsEnabled ||
-    !Number.isFinite(policy.reactionProbability) ||
-    policy.reactionProbability < 0 ||
-    policy.reactionProbability > 1 ||
-    identity.mode !== "ordinary" ||
-    identity.scope_id !== ownerId ||
-    identity.connection_id !== "" ||
-    !validReaction(emoji)
-  ) {
+  if (signal.aborted || !policy.reactionsEnabled) {
+    return false;
+  }
+
+  const rate = policy.reactionProbability;
+  if (!Number.isFinite(rate) || rate < 0 || rate > 1) {
+    return false;
+  }
+
+  const ordinary = identity.mode === CONVERSATION_MODE.ORDINARY && identity.connection_id === "";
+  if (!ordinary || identity.scope_id !== ownerId || !validReaction(emoji)) {
     return false;
   }
 
@@ -44,9 +49,5 @@ export async function reactToOrdinaryMessage(
   }
 
   // Conservatively claim before the network call: an uncertain outcome is never retried.
-  return transport.setMessageReaction(
-    { mode: "ordinary", chatId: identity.scope_id, messageId },
-    emoji,
-    signal,
-  );
+  return transport.setMessageReaction({ mode: CONVERSATION_MODE.ORDINARY, chatId: identity.scope_id, messageId }, emoji, signal);
 }

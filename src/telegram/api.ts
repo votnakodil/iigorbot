@@ -1,11 +1,16 @@
 import { AbortController as GrammyAbortController } from "abort-controller";
 import { Api, GrammyError, HttpError } from "grammy";
-import type {
-  InlineKeyboardMarkup,
-  InlineQueryResultArticle,
-  ReactionTypeEmoji,
-  Update,
-} from "grammy/types";
+import type { InlineKeyboardMarkup, InlineQueryResultArticle, ReactionTypeEmoji, Update } from "grammy/types";
+import { CONVERSATION_MODE, SECOND_MS } from "../constants.ts";
+import { MESSAGE } from "./messages.ts";
+
+const API_TIMEOUT_SECONDS = 40;
+const MAX_RETRIES = 7;
+const MAX_RETRY_AFTER_SECONDS = 3600;
+const MAX_RETRY_DELAY_MS = 30 * SECOND_MS;
+const INITIAL_RETRY_DELAY_MS = 500;
+const RATE_LIMIT = 429;
+const UNCERTAIN_OUTCOME = "outbound operation failed or uncertain";
 
 export type PollingRequest = {
   offset?: number;
@@ -13,55 +18,32 @@ export type PollingRequest = {
   limit: number;
   allowed_updates: Exclude<keyof Update, "update_id">[];
 };
-export type TextDestination =
-  { mode: "ordinary"; chatId: string } | { mode: "business"; chatId: string; connectionId: string };
+export type TextDestination = { mode: typeof CONVERSATION_MODE.ORDINARY; chatId: string } | { mode: typeof CONVERSATION_MODE.BUSINESS; chatId: string; connectionId: string };
 export type ReactionDestination =
-  | { mode: "ordinary"; chatId: string; messageId: string }
+  | { mode: typeof CONVERSATION_MODE.ORDINARY; chatId: string; messageId: string }
   | {
-      mode: "business";
+      mode: typeof CONVERSATION_MODE.BUSINESS;
       chatId: string;
       messageId: string;
       connectionId: string;
     }
-  | { mode: "inline"; inlineId: string };
+  | { mode: typeof CONVERSATION_MODE.INLINE; inlineId: string };
 export interface ResponseTransport {
   getBusinessConnection(id: string, signal: AbortSignal): Promise<unknown>;
-  sendAdminMessage(
-    chatId: string,
-    text: string,
-    keyboard: InlineKeyboardMarkup,
-    signal: AbortSignal,
-  ): Promise<unknown>;
-  editAdminMessage(
-    chatId: string,
-    messageId: number,
-    text: string,
-    keyboard: InlineKeyboardMarkup,
-    signal: AbortSignal,
-  ): Promise<unknown>;
+  sendAdminMessage(chatId: string, text: string, keyboard: InlineKeyboardMarkup, signal: AbortSignal): Promise<unknown>;
+  editAdminMessage(chatId: string, messageId: number, text: string, keyboard: InlineKeyboardMarkup, signal: AbortSignal): Promise<unknown>;
   sendMessage(destination: TextDestination, text: string, signal: AbortSignal): Promise<unknown>;
-  answerInlineQuery(
-    queryId: string,
-    results: readonly InlineQueryResultArticle[],
-    signal: AbortSignal,
-  ): Promise<unknown>;
+  answerInlineQuery(queryId: string, results: readonly InlineQueryResultArticle[], signal: AbortSignal): Promise<unknown>;
   editInlineMessage(inlineId: string, text: string, signal: AbortSignal): Promise<unknown>;
   answerCallbackQuery(id: string, signal: AbortSignal): Promise<unknown>;
-  setMessageReaction(
-    destination: ReactionDestination,
-    emoji: ReactionTypeEmoji["emoji"],
-    signal: AbortSignal,
-  ): Promise<boolean>;
+  setMessageReaction(destination: ReactionDestination, emoji: ReactionTypeEmoji["emoji"], signal: AbortSignal): Promise<boolean>;
 }
 export interface TelegramTransport extends Partial<ResponseTransport> {
   getMe(signal: AbortSignal): Promise<unknown>;
   getUpdates(request: PollingRequest, signal: AbortSignal): Promise<unknown>;
 }
 
-async function withSignal<T>(
-  signal: AbortSignal,
-  action: (signal: GrammyAbortController["signal"]) => Promise<T>,
-) {
+async function withSignal<T>(signal: AbortSignal, action: (signal: GrammyAbortController["signal"]) => Promise<T>) {
   signal.throwIfAborted();
   const controller = new GrammyAbortController();
   const abort = () => controller.abort();
@@ -73,110 +55,67 @@ async function withSignal<T>(
   }
 }
 
-export function createTelegramTransport(
-  token: string,
-  fetchOverride?: (url: string | URL, options: unknown) => Promise<Response>,
-): TelegramTransport & ResponseTransport {
+function validChatId(chatId: string) {
+  return /^[1-9]\d*$/.test(chatId) && Number.isSafeInteger(Number(chatId));
+}
+
+export function createTelegramTransport(token: string, fetchOverride?: (url: string | URL, options: unknown) => Promise<Response>): TelegramTransport & ResponseTransport {
   const api = new Api(token, {
-    timeoutSeconds: 40,
+    timeoutSeconds: API_TIMEOUT_SECONDS,
     sensitiveLogs: false,
     ...(fetchOverride ? { fetch: fetchOverride } : {}),
   });
   return {
     sendAdminMessage: (chatId, text, keyboard, signal) =>
-      outbound(() =>
-        withSignal(signal, (inner) => {
-          if (!/^[1-9]\d*$/.test(chatId) || !Number.isSafeInteger(Number(chatId))) {
-            throw new TelegramFailure("invalid administrative chat");
-          }
-          return api.sendMessage(chatId, text, { reply_markup: keyboard }, inner);
-        }),
-      ),
+      outbound(signal, (inner) => {
+        if (!validChatId(chatId)) {
+          throw new TelegramFailure("invalid administrative chat");
+        }
+        return api.sendMessage(chatId, text, { reply_markup: keyboard }, inner);
+      }),
     editAdminMessage: async (chatId, messageId, text, keyboard, signal) => {
-      if (
-        !/^[1-9]\d*$/.test(chatId) ||
-        !Number.isSafeInteger(Number(chatId)) ||
-        !Number.isSafeInteger(messageId) ||
-        messageId <= 0
-      ) {
+      if (!validChatId(chatId) || !Number.isSafeInteger(messageId) || messageId <= 0) {
         throw new TelegramFailure("invalid administrative destination");
       }
       try {
-        return await withSignal(signal, (inner) =>
-          api.editMessageText(chatId, messageId, text, { reply_markup: keyboard }, inner),
-        );
+        return await withSignal(signal, (inner) => api.editMessageText(chatId, messageId, text, { reply_markup: keyboard }, inner));
       } catch (error) {
-        if (
-          error instanceof GrammyError &&
-          error.error_code === 400 &&
-          error.description.includes("message is not modified")
-        ) {
+        if (error instanceof GrammyError && error.error_code === 400 && error.description.includes("message is not modified")) {
           return true;
         }
-        throw new TelegramFailure("outbound operation failed or uncertain");
+        throw new TelegramFailure(UNCERTAIN_OUTCOME);
       }
     },
-    getBusinessConnection: (id, signal) =>
-      outbound(() => withSignal(signal, (inner) => api.getBusinessConnection(id, inner))),
+    getBusinessConnection: (id, signal) => outbound(signal, (inner) => api.getBusinessConnection(id, inner)),
     sendMessage: (destination, text, signal) =>
-      outbound(() =>
-        withSignal(signal, (inner) => {
-          if (
-            !/^[1-9]\d*$/.test(destination.chatId) ||
-            !Number.isSafeInteger(Number(destination.chatId))
-          ) {
-            throw new TelegramFailure("invalid private chat");
+      outbound(signal, (inner) => {
+        if (!validChatId(destination.chatId)) {
+          throw new TelegramFailure("invalid private chat");
+        }
+        if (destination.mode === CONVERSATION_MODE.BUSINESS) {
+          if (!destination.connectionId) {
+            throw new TelegramFailure("missing business connection");
           }
-          if (destination.mode === "business") {
-            if (!destination.connectionId) {
-              throw new TelegramFailure("missing business connection");
-            }
-            return api.sendMessage(
-              destination.chatId,
-              `AI-ассистент: ${text}`,
-              { business_connection_id: destination.connectionId },
-              inner,
-            );
-          }
-          if (destination.mode !== "ordinary") {
-            throw new TelegramFailure("invalid text destination");
-          }
-          return api.sendMessage(destination.chatId, text, {}, inner);
-        }),
-      ),
-    answerInlineQuery: (id, results, signal) =>
-      outbound(() =>
-        withSignal(signal, (inner) =>
-          api.answerInlineQuery(id, results, { cache_time: 0, is_personal: true }, inner),
-        ),
-      ),
-    editInlineMessage: (id, text, signal) =>
-      outbound(() => withSignal(signal, (inner) => api.editMessageTextInline(id, text, {}, inner))),
-    answerCallbackQuery: (id, signal) =>
-      outbound(() => withSignal(signal, (inner) => api.answerCallbackQuery(id, {}, inner))),
+          return api.sendMessage(destination.chatId, MESSAGE.BUSINESS_PREFIX + text, { business_connection_id: destination.connectionId }, inner);
+        }
+        if (destination.mode !== CONVERSATION_MODE.ORDINARY) {
+          throw new TelegramFailure("invalid text destination");
+        }
+        return api.sendMessage(destination.chatId, text, {}, inner);
+      }),
+    answerInlineQuery: (id, results, signal) => outbound(signal, (inner) => api.answerInlineQuery(id, results, { cache_time: 0, is_personal: true }, inner)),
+    editInlineMessage: (id, text, signal) => outbound(signal, (inner) => api.editMessageTextInline(id, text, {}, inner)),
+    answerCallbackQuery: (id, signal) => outbound(signal, (inner) => api.answerCallbackQuery(id, {}, inner)),
     setMessageReaction: async (destination, emoji, signal) => {
-      if (destination.mode !== "ordinary" || !validReaction(emoji)) {
+      if (destination.mode !== CONVERSATION_MODE.ORDINARY || !validReaction(emoji)) {
         return false;
       }
       const id = Number(destination.messageId);
-      if (
-        !/^[1-9]\d*$/.test(destination.chatId) ||
-        !Number.isSafeInteger(id) ||
-        id <= 0 ||
-        String(id) !== destination.messageId
-      ) {
+      if (!/^[1-9]\d*$/.test(destination.chatId) || !Number.isSafeInteger(id) || id <= 0 || String(id) !== destination.messageId) {
         return false;
       }
       try {
-        return await withSignal(signal, (inner) =>
-          api.setMessageReaction(
-            destination.chatId,
-            id,
-            [{ type: "emoji", emoji }],
-            { is_big: false },
-            inner,
-          ),
-        );
+        return await withSignal(signal, (inner) => api.setMessageReaction(destination.chatId, id, [{ type: "emoji", emoji }], { is_big: false }, inner));
       } catch {
         signal.throwIfAborted();
         return false;
@@ -187,7 +126,7 @@ export function createTelegramTransport(
   };
 }
 
-const standardEmoji: ReadonlySet<string> = new Set<ReactionTypeEmoji["emoji"]>([
+const STANDARD_EMOJI: ReadonlySet<string> = new Set<ReactionTypeEmoji["emoji"]>([
   "👍",
   "👎",
   "❤",
@@ -262,18 +201,22 @@ const standardEmoji: ReadonlySet<string> = new Set<ReactionTypeEmoji["emoji"]>([
   "🤷‍♀",
   "😡",
 ]);
+
 export function validReaction(emoji: unknown): emoji is ReactionTypeEmoji["emoji"] {
-  return typeof emoji === "string" && standardEmoji.has(emoji);
+  return typeof emoji === "string" && STANDARD_EMOJI.has(emoji);
 }
-async function outbound<T>(action: () => Promise<T>): Promise<T> {
+
+async function outbound<T>(signal: AbortSignal, action: (inner: GrammyAbortController["signal"]) => Promise<T>): Promise<T> {
   try {
-    return await action();
+    return await withSignal(signal, action);
   } catch {
-    throw new TelegramFailure("outbound operation failed or uncertain");
+    throw new TelegramFailure(UNCERTAIN_OUTCOME);
   }
 }
+
 export class TelegramFailure extends Error {
   readonly code: string;
+
   constructor(code: string) {
     super(`Telegram gateway: ${code}`);
     this.code = code;
@@ -291,11 +234,7 @@ function failureReason(code: number | undefined) {
   return code === undefined ? "transport failure" : String(code);
 }
 
-export async function request<T>(
-  action: () => Promise<T>,
-  signal: AbortSignal,
-  log: (event: string) => void,
-): Promise<T> {
+export async function request<T>(action: () => Promise<T>, signal: AbortSignal, log: (event: string) => void): Promise<T> {
   for (let retry = 0; ; retry++) {
     signal.throwIfAborted();
     try {
@@ -305,31 +244,21 @@ export async function request<T>(
       if (error instanceof TelegramFailure) {
         throw error;
       }
-      const code =
-        error instanceof GrammyError &&
-        Number.isInteger(error.error_code) &&
-        error.error_code >= 100 &&
-        error.error_code <= 599
-          ? error.error_code
-          : undefined;
-      const temporary =
-        error instanceof HttpError ||
-        code === 429 ||
-        (code !== undefined && code >= 500 && code <= 599);
-      if (!temporary || retry >= 7) {
+      const errorCode = error instanceof GrammyError ? error.error_code : undefined;
+      const code = errorCode !== undefined && Number.isInteger(errorCode) && errorCode >= 100 && errorCode <= 599 ? errorCode : undefined;
+      const temporary = error instanceof HttpError || code === RATE_LIMIT || (code !== undefined && code >= 500 && code <= 599);
+      if (!temporary || retry >= MAX_RETRIES) {
         throw new TelegramFailure(failureReason(code));
       }
-      const retryAfter =
-        error instanceof GrammyError && code === 429 ? error.parameters.retry_after : undefined;
-      if (
-        retryAfter !== undefined &&
-        (!Number.isSafeInteger(retryAfter) || retryAfter < 0 || retryAfter > 3600)
-      ) {
+
+      const retryAfter = error instanceof GrammyError && code === RATE_LIMIT ? error.parameters.retry_after : undefined;
+      if (retryAfter !== undefined && (!Number.isSafeInteger(retryAfter) || retryAfter < 0 || retryAfter > MAX_RETRY_AFTER_SECONDS)) {
         throw new TelegramFailure("invalid or excessive retry_after");
       }
-      const delay = Math.min(30000, 500 * 2 ** retry) * (0.5 + Math.random() * 0.5);
+
+      const delay = Math.min(MAX_RETRY_DELAY_MS, INITIAL_RETRY_DELAY_MS * 2 ** retry) * (0.5 + Math.random() * 0.5);
       log(`telegram retry code=${code ?? "network"} attempt=${retry + 1}`);
-      await wait(Math.max(delay, (retryAfter ?? 0) * 1000), signal);
+      await wait(Math.max(delay, (retryAfter ?? 0) * SECOND_MS), signal);
     }
   }
 }

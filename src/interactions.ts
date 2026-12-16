@@ -1,4 +1,5 @@
 import { z as zod } from "zod";
+import type { EVENT, MessageDirection, RESPONSE } from "./constants.ts";
 import type { ConversationIdentity } from "./storage/models.ts";
 
 export const mediaSchema = zod.object({
@@ -21,27 +22,27 @@ export type BusinessConnection = {
 };
 
 export type StoredEvent =
-  | { kind: "connection"; connection: BusinessConnection; ownerId: string }
+  | { kind: typeof EVENT.CONNECTION; connection: BusinessConnection; ownerId: string }
   | {
-      kind: "business";
+      kind: typeof EVENT.BUSINESS;
       identity: ConversationIdentity;
       ownerId: string;
       senderId: string;
       messageId: string;
       content: string | undefined;
       date: number;
-      direction: "incoming" | "manual" | "bot";
+      direction: MessageDirection;
       edited: boolean;
       displayName?: string;
     }
   | {
-      kind: "delete";
+      kind: typeof EVENT.DELETE;
       identity: ConversationIdentity;
       ownerId: string;
       messageIds: string[];
     }
   | {
-      kind: "inline_query";
+      kind: typeof EVENT.INLINE_QUERY;
       queryId: string;
       ownerId: string;
       query: string;
@@ -49,20 +50,18 @@ export type StoredEvent =
       resultId: string;
     }
   | {
-      kind: "inline_selection";
+      kind: typeof EVENT.INLINE_SELECTION;
       ownerId: string;
       resultId: string;
       query: string;
       inlineId: string;
     }
   | {
-      kind: "callback";
+      kind: typeof EVENT.CALLBACK;
       callbackId: string;
       ownerId: string;
       resultId: string;
       inlineId: string;
     };
 
-export type StoredAction =
-  | { kind: "answer"; queryId: string; resultId?: string }
-  | { kind: "callback"; callbackId: string; valid: boolean };
+export type StoredAction = { kind: typeof RESPONSE.ANSWER; queryId: string; resultId?: string } | { kind: typeof RESPONSE.CALLBACK; callbackId: string; valid: boolean };

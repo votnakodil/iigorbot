@@ -4,22 +4,21 @@ import { Storage } from "./storage/index.ts";
 import { TelegramFailure, type TelegramTransport } from "./telegram/api.ts";
 import { TelegramGateway } from "./telegram/index.ts";
 
-export async function runApplication(
-  options: {
-    environment?: NodeJS.ProcessEnv;
-    transportFactory?: (token: string) => TelegramTransport;
-    signal?: AbortSignal;
-    log?: (event: string) => void;
-    error?: (event: string) => void;
-  } = {},
-) {
-  const {
-    environment = env,
-    transportFactory,
-    signal,
-    log = (event) => stdout.write(`${event}\n`),
-    error: report = (event) => stderr.write(`${event}\n`),
-  } = options;
+type ApplicationOptions = {
+  environment?: NodeJS.ProcessEnv;
+  transportFactory?: (token: string) => TelegramTransport;
+  signal?: AbortSignal;
+  log?: (event: string) => void;
+  error?: (event: string) => void;
+};
+
+const STORAGE_ERROR = "Unable to initialize or close SQLite storage";
+
+export async function runApplication(options: ApplicationOptions = {}) {
+  const { environment = env, transportFactory, signal } = options;
+  const log = options.log ?? ((event: string) => stdout.write(`${event}\n`));
+  const report = options.error ?? ((event: string) => stderr.write(`${event}\n`));
+
   let config: ReturnType<typeof loadConfig>;
   try {
     config = loadConfig(environment);
@@ -30,25 +29,30 @@ export async function runApplication(
     report(error.message);
     return 1;
   }
+
   let storage: Storage;
+
   try {
     storage = Storage.open(config.storage.sqlitePath, config.conversation.maxInteractions);
   } catch {
-    report("Unable to initialize or close SQLite storage");
+    report(STORAGE_ERROR);
     return 1;
   }
+
   const controller = new AbortController();
   const stop = () => controller.abort();
   const shutdown = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
+
   let status = 0;
+
   try {
     log("iigorbot initialized");
     // Stage 02.1 intentionally has no live polling entry point.
     // A transport must be supplied explicitly by the caller.
     if (transportFactory) {
-      await new TelegramGateway({
+      const gateway = new TelegramGateway({
         storage,
         transport: transportFactory(config.telegram.botToken),
         ownerId: config.telegram.ownerUserId,
@@ -63,7 +67,9 @@ export async function runApplication(
           },
         },
         log,
-      }).run(shutdown);
+      });
+
+      await gateway.run(shutdown);
     }
   } catch (error) {
     // The gateway emits only its own safe error codes.
@@ -75,9 +81,10 @@ export async function runApplication(
     try {
       storage.close();
     } catch {
-      report("Unable to initialize or close SQLite storage");
+      report(STORAGE_ERROR);
       status = 1;
     }
   }
+
   return status;
 }

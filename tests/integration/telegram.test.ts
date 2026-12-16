@@ -32,6 +32,7 @@ const update = {
 };
 let temporaryDirectory: string;
 let databasePath: string;
+
 beforeEach(() => {
   temporaryDirectory = mkdtempSync(join(tmpdir(), "iigorbot-gateway-"));
   databasePath = join(temporaryDirectory, "test.sqlite");
@@ -41,6 +42,7 @@ afterEach(() => {
   rmSync(temporaryDirectory, { recursive: true, force: true });
   vi.restoreAllMocks();
 });
+
 function environment() {
   return {
     ...validEnvironment,
@@ -48,6 +50,7 @@ function environment() {
     SQLITE_PATH: databasePath,
   };
 }
+
 test("application commits data before confirmation, reopens and does not duplicate; closes after signal", async () => {
   const before = [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")];
   const offsets: (number | undefined)[] = [];
@@ -68,17 +71,18 @@ test("application commits data before confirmation, reopens and does not duplica
         return [];
       },
     };
-    expect(
-      await runApplication({
-        environment: environment(),
-        transportFactory: (token) => {
-          expect(token).toBe(validEnvironment.TELEGRAM_BOT_TOKEN);
-          return transport;
-        },
-        signal: controller.signal,
-        log: () => {},
-      }),
-    ).toBe(0);
+
+    const status = await runApplication({
+      environment: environment(),
+      transportFactory: (token) => {
+        expect(token).toBe(validEnvironment.TELEGRAM_BOT_TOKEN);
+        return transport;
+      },
+      signal: controller.signal,
+      log: () => {},
+    });
+
+    expect(status).toBe(0);
     expect(close).toHaveBeenCalledOnce();
     close.mockRestore();
   }
@@ -101,43 +105,39 @@ test("application commits data before confirmation, reopens and does not duplica
   expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
   expect([process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")]).toEqual(before);
 });
+
 test("configuration and storage failures never initialize transport", async () => {
   const transport: TelegramTransport = { getMe: vi.fn(), getUpdates: vi.fn() };
   const errors: string[] = [];
-  expect(
-    await runApplication({
-      environment: {},
-      transportFactory: () => transport,
-      error: (error) => errors.push(error),
-    }),
-  ).toBe(1);
+  const transportFactory = () => transport;
+  const report = (error: string) => errors.push(error);
+
+  const invalidConfig = await runApplication({ environment: {}, transportFactory, error: report });
+  expect(invalidConfig).toBe(1);
+
   writeFileSync(databasePath, "not SQLite");
-  expect(
-    await runApplication({
-      environment: environment(),
-      transportFactory: () => transport,
-      error: (error) => errors.push(error),
-    }),
-  ).toBe(1);
+  const invalidStorage = await runApplication({ environment: environment(), transportFactory, error: report });
+
+  expect(invalidStorage).toBe(1);
   expect(transport.getMe).not.toHaveBeenCalled();
   expect(errors.join()).not.toContain(databasePath);
 });
+
 test("migration v1 preserves data and assigns epoch zero", () => {
   {
     using database = new Database(databasePath);
     migrate(database, migrations.slice(0, 1));
-    database
-      .prepare(`
+
+    const insertUpdate = `
       INSERT INTO processed_updates (bot_id, update_id, received_at, type, disposition)
       VALUES (?, ?, ?, ?, ?)
-    `)
-      .run("42", "10", 100, "message", "accepted");
-    database
-      .prepare(
-        "INSERT INTO polling_cursor (bot_id, last_committed_offset, updated_at) VALUES(?,?,?)",
-      )
-      .run("42", "11", 100);
+    `;
+    const insertCursor = "INSERT INTO polling_cursor (bot_id, last_committed_offset, updated_at) VALUES (?, ?, ?)";
+
+    database.prepare(insertUpdate).run("42", "10", 100, "message", "accepted");
+    database.prepare(insertCursor).run("42", "11", 100);
   }
+
   const storage = Storage.open(databasePath);
   try {
     expect(storage.diagnostics().schemaVersion).toBe(4);
@@ -152,33 +152,18 @@ test("migration v1 preserves data and assigns epoch zero", () => {
     storage.close();
   }
 });
+
 test("actual SQLite transaction rollback also removes newly created dialogue", () => {
   const storage = Storage.open(databasePath);
   try {
     using database = new Database(databasePath);
-    database.exec(
-      "CREATE TRIGGER fail_job BEFORE INSERT ON jobs BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;",
-    );
-    expect(() =>
-      storage.commitUpdates(
-        "42",
-        undefined,
-        [
-          {
-            update: {
-              bot_id: "42",
-              update_id: "123",
-              received_at: 100,
-              type: "message",
-              disposition: "accepted",
-            },
-            jobs: [],
-            incoming: { identity, messageId: "1", content: "synthetic" },
-          },
-        ],
-        100,
-      ),
-    ).toThrow("synthetic failure");
+    database.exec("CREATE TRIGGER fail_job BEFORE INSERT ON jobs BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;");
+
+    const update = { bot_id: "42", update_id: "123", received_at: 100, type: "message", disposition: "accepted" };
+    const incoming = { identity, messageId: "1", content: "synthetic" };
+    const batch = [{ update, jobs: [], incoming }];
+
+    expect(() => storage.commitUpdates("42", undefined, batch, 100)).toThrow("synthetic failure");
     expect(storage.getConversation(identity)).toBeUndefined();
     expect(storage.getCursor("42")).toBeUndefined();
     expect(storage.hasUpdate("42", "123")).toBe(false);

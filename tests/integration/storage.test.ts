@@ -65,9 +65,7 @@ test("stores 17 strict tables with schema 4 and valid references", () => {
   expect(database.prepare("PRAGMA user_version").get()?.user_version).toBe(4);
   expect(database.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
   expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
-  expect(
-    database.prepare("SELECT name FROM pragma_table_list WHERE strict=1 AND schema='main'").all(),
-  ).toHaveLength(17);
+  expect(database.prepare("SELECT name FROM pragma_table_list WHERE strict=1 AND schema='main'").all()).toHaveLength(17);
 });
 
 test("rejects duplicate conversation identities even with different ids", () => {
@@ -75,15 +73,14 @@ test("rejects duplicate conversation identities even with different ids", () => 
   storage.createConversation(identity);
 
   using database = new Database(databasePath);
-  const duplicate = database.prepare(`
+  const copyIdentity = `
     INSERT INTO conversations(id, bot_id, mode, connection_id, scope_id, updated_at)
     SELECT 'new', bot_id, mode, connection_id, scope_id, updated_at
     FROM conversations
-  `);
+  `;
+  const duplicate = database.prepare(copyIdentity);
 
-  expect(() => duplicate.run()).toThrow(
-    /UNIQUE constraint failed: conversations.bot_id, conversations.mode, conversations.connection_id, conversations.scope_id/,
-  );
+  expect(() => duplicate.run()).toThrow(/UNIQUE constraint failed: conversations.bot_id, conversations.mode, conversations.connection_id, conversations.scope_id/);
 });
 
 test("enforces conversation mode, generation, required fields and STRICT types", () => {
@@ -91,18 +88,12 @@ test("enforces conversation mode, generation, required fields and STRICT types",
   const conversation = storage.createConversation(identity);
 
   using database = new Database(databasePath);
-  const setGeneration = database.prepare("UPDATE conversations SET generation=? WHERE id=?");
-  const setMode = database.prepare("UPDATE conversations SET mode=? WHERE id=?");
+  const setGeneration = database.prepare("UPDATE conversations SET generation = ? WHERE id = ?");
+  const setMode = database.prepare("UPDATE conversations SET mode = ? WHERE id = ?");
 
-  expect(() => setGeneration.run(-1, conversation.id)).toThrow(
-    "CHECK constraint failed: generation>=0",
-  );
-  expect(() => setGeneration.run("invalid", conversation.id)).toThrow(
-    "cannot store TEXT value in INTEGER column conversations.generation",
-  );
-  expect(() => setMode.run(null, conversation.id)).toThrow(
-    "NOT NULL constraint failed: conversations.mode",
-  );
+  expect(() => setGeneration.run(-1, conversation.id)).toThrow("CHECK constraint failed: generation>=0");
+  expect(() => setGeneration.run("invalid", conversation.id)).toThrow("cannot store TEXT value in INTEGER column conversations.generation");
+  expect(() => setMode.run(null, conversation.id)).toThrow("NOT NULL constraint failed: conversations.mode");
   expect(() => setMode.run("invalid", conversation.id)).toThrow("CHECK constraint failed: mode IN");
 });
 
@@ -111,23 +102,18 @@ test("enforces settings references, flags and JSON with the same valid insert", 
   const conversation = storage.createConversation(identity);
 
   using database = new Database(databasePath, { enableForeignKeyConstraints: true });
-  const insert = database.prepare(`
+  const insertSettings = `
     INSERT INTO chat_settings (
       conversation_id, allow_auto, tool_policy, owner_pause, style, retention, access_inherited
     )
     VALUES (?, ?, ?, 0, 'null', 'null', ?)
-  `);
+  `;
+  const insert = database.prepare(insertSettings);
 
   expect(() => insert.run("missing", 1, "{}", 0)).toThrow("FOREIGN KEY constraint failed");
-  expect(() => insert.run(conversation.id, 2, "{}", 0)).toThrow(
-    "CHECK constraint failed: allow_auto",
-  );
-  expect(() => insert.run(conversation.id, 1, "invalid", 0)).toThrow(
-    "CHECK constraint failed: json_valid(tool_policy)",
-  );
-  expect(() => insert.run(conversation.id, 1, "{}", 2)).toThrow(
-    "CHECK constraint failed: access_inherited",
-  );
+  expect(() => insert.run(conversation.id, 2, "{}", 0)).toThrow("CHECK constraint failed: allow_auto");
+  expect(() => insert.run(conversation.id, 1, "invalid", 0)).toThrow("CHECK constraint failed: json_valid(tool_policy)");
+  expect(() => insert.run(conversation.id, 1, "{}", 2)).toThrow("CHECK constraint failed: access_inherited");
   expect(insert.run(conversation.id, 1, "{}", 0).changes).toBe(1);
 });
 
@@ -178,7 +164,5 @@ test("validates runtime limits and handles closed storage", async () => {
   expect(() => Storage.open(databasePath, 0)).toThrow("Invalid interaction limit");
   storage = Storage.open(databasePath);
   storage.close();
-  await expect(storage.backupTo(join(temporaryDirectory, "backup.sqlite"))).rejects.toThrow(
-    "Backup unavailable",
-  );
+  await expect(storage.backupTo(join(temporaryDirectory, "backup.sqlite"))).rejects.toThrow("Backup unavailable");
 });

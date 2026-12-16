@@ -1,17 +1,17 @@
 import type { InlineKeyboardMarkup } from "grammy/types";
 import { z as zod } from "zod";
+import { type EVENT, type RESPONSE, TOOL } from "../constants.ts";
 import type { AudioInput } from "../interactions.ts";
+import { CLEAR_SCOPE, COMMAND, COMMAND_ENTITY, MENU_ACTION, PAGE } from "./constants.ts";
 
-export const commandNames = ["start", "settings", "transcribe", "clear", "cancel"] as const;
-export type CommandName = (typeof commandNames)[number] | "unknown" | "other";
+const COMMAND_NAMES = Object.values(COMMAND);
+export type CommandName = (typeof COMMAND_NAMES)[number] | "unknown" | "other";
+type CommandEntity = { type: string; offset: number; length?: number | undefined };
 
-export function parseCommand(
-  text: string,
-  username: string,
-  entities?: { type: string; offset: number; length?: number | undefined }[],
-): CommandName | undefined {
-  const entity = entities?.find((entity) => entity.type === "bot_command" && entity.offset === 0);
+export function parseCommand(text: string, username: string, entities?: CommandEntity[]): CommandName | undefined {
+  const entity = entities?.find((entity) => entity.type === COMMAND_ENTITY && entity.offset === 0);
   const match = /^\/([a-zA-Z0-9_]+)(?:@([a-zA-Z0-9_]+))?(?=\s|$)/.exec(text);
+
   if (!match) {
     return undefined;
   }
@@ -26,68 +26,71 @@ export function parseCommand(
   }
 
   const requested = match[1]?.toLowerCase();
-  const command = commandNames.find((name) => name === requested);
+  const command = COMMAND_NAMES.find((name) => name === requested);
+
   return command ?? "unknown";
 }
 
 export { type AudioInput, audioSchema, mediaSchema } from "../interactions.ts";
-export { type AdminPolicy, defaultPolicy } from "../preferences.ts";
+export { type AdminPolicy, DEFAULT_POLICY } from "../preferences.ts";
 
 export const menuAction = zod.discriminatedUnion("kind", [
   zod.object({
-    kind: zod.literal("view"),
-    page: zod.enum(["start", "settings", "business", "reactions", "memory", "tools"]),
+    kind: zod.literal(MENU_ACTION.VIEW),
+    page: zod.enum(PAGE),
     offset: zod.int().nonnegative().optional(),
   }),
-  zod.object({ kind: zod.literal("business_policy"), all: zod.boolean() }),
-  zod.object({ kind: zod.literal("dialog"), id: zod.string() }),
+  zod.object({ kind: zod.literal(MENU_ACTION.BUSINESS_POLICY), all: zod.boolean() }),
+  zod.object({ kind: zod.literal(MENU_ACTION.DIALOG), id: zod.string() }),
   zod.object({
-    kind: zod.literal("dialog_access"),
+    kind: zod.literal(MENU_ACTION.DIALOG_ACCESS),
     id: zod.string(),
     enabled: zod.boolean(),
   }),
-  zod.object({ kind: zod.literal("reactions_enabled"), enabled: zod.boolean() }),
+  zod.object({ kind: zod.literal(MENU_ACTION.REACTIONS_ENABLED), enabled: zod.boolean() }),
   zod.object({
-    kind: zod.literal("reaction_probability"),
+    kind: zod.literal(MENU_ACTION.REACTION_PROBABILITY),
     value: zod.number().min(0).max(1),
   }),
-  zod.object({ kind: zod.literal("reset_reactions") }),
-  zod.object({ kind: zod.literal("tools"), id: zod.string() }),
+  zod.object({ kind: zod.literal(MENU_ACTION.RESET_REACTIONS) }),
+  zod.object({ kind: zod.literal(MENU_ACTION.TOOLS), id: zod.string() }),
   zod.object({
-    kind: zod.literal("tool"),
+    kind: zod.literal(MENU_ACTION.TOOL),
     id: zod.string(),
-    name: zod.enum(["tavily", "wikipedia", "deepl"]),
+    name: zod.enum(TOOL),
     enabled: zod.boolean(),
   }),
   zod.object({
-    kind: zod.literal("confirm"),
-    scope: zod.enum(["ordinary", "inline", "business", "all"]),
+    kind: zod.literal(MENU_ACTION.CONFIRM),
+    scope: zod.enum(CLEAR_SCOPE),
     id: zod.string().optional(),
   }),
   zod.object({
-    kind: zod.literal("clear"),
-    scope: zod.enum(["ordinary", "inline", "business", "all"]),
+    kind: zod.literal(MENU_ACTION.CLEAR),
+    scope: zod.enum(CLEAR_SCOPE),
     id: zod.string().optional(),
   }),
-  zod.object({ kind: zod.literal("transcribe") }),
-  zod.object({ kind: zod.literal("close") }),
+  zod.object({ kind: zod.literal(MENU_ACTION.TRANSCRIBE) }),
+  zod.object({ kind: zod.literal(MENU_ACTION.CLOSE) }),
 ]);
 export type MenuAction = zod.infer<typeof menuAction>;
+export type PageAction = Extract<MenuAction, { kind: typeof MENU_ACTION.VIEW }>;
+
 export type MenuView = {
   text: string;
   buttons: { label: string; action: MenuAction }[][];
 };
 export type AdminEvent =
   | {
-      kind: "command";
+      kind: typeof EVENT.COMMAND;
       ownerId: string;
       messageId: string;
       command: CommandName;
       audio?: AudioInput;
     }
-  | { kind: "audio"; ownerId: string; audio: AudioInput }
+  | { kind: typeof EVENT.AUDIO; ownerId: string; audio: AudioInput }
   | {
-      kind: "ordinary_callback";
+      kind: typeof EVENT.ORDINARY_CALLBACK;
       ownerId: string;
       callbackId: string;
       chatId: string;
@@ -96,13 +99,12 @@ export type AdminEvent =
       authorized: boolean;
     };
 export type AdminResponse = {
-  kind: "admin_send" | "admin_edit";
+  kind: typeof RESPONSE.ADMIN_SEND | typeof RESPONSE.ADMIN_EDIT;
   ownerId: string;
   messageId?: string;
   token?: string;
   text: string;
   keyboard: InlineKeyboardMarkup;
 };
-export const menuLifetime = 15 * 60 * 1000;
 
 export { probabilityAllows } from "../probability.ts";

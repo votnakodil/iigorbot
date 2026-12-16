@@ -6,11 +6,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { type ConversationIdentity, Storage } from "../../src/storage/index.ts";
 import { migrate, migrations } from "../../src/storage/migrations.ts";
 import { createTelegramTransport } from "../../src/telegram/api.ts";
-import {
-  type AdminResponse,
-  defaultPolicy,
-  probabilityAllows,
-} from "../../src/telegram/commands.ts";
+import { type AdminResponse, DEFAULT_POLICY, probabilityAllows } from "../../src/telegram/commands.ts";
 import type { InlineAction } from "../../src/telegram/events.ts";
 import { TelegramGateway } from "../../src/telegram/index.ts";
 import { normalizeBatch } from "../../src/telegram/normalize.ts";
@@ -19,7 +15,9 @@ import { reactToOrdinaryMessage } from "../../src/telegram/reactions.ts";
 const owner = { id: 100, is_bot: false, first_name: "Owner" };
 const bot = { id: 42, is_bot: true, first_name: "Mock", username: "mock_bot" };
 const peer = { id: 200, is_bot: false, first_name: "Guest" };
-const now = 1700000000000;
+const now = 1_700_000_000_000;
+const ALWAYS_REACT = { reactionsEnabled: true, reactionProbability: 1 };
+
 const ordinary: ConversationIdentity = {
   bot_id: "42",
   mode: "ordinary",
@@ -32,13 +30,14 @@ const business: ConversationIdentity = {
   connection_id: "biz",
   scope_id: "200",
 };
+
 let temporaryDirectory: string;
 let databasePath: string;
 let storage: Storage;
 let sequence: number;
 let offset: string | undefined;
 let time: number;
-let policy = defaultPolicy;
+let policy = DEFAULT_POLICY;
 let menu: AdminResponse | undefined;
 let menuId: number;
 
@@ -52,7 +51,7 @@ beforeEach(() => {
   time = now;
   menu = undefined;
   menuId = 1000;
-  policy = defaultPolicy;
+  policy = DEFAULT_POLICY;
 });
 
 afterEach(() => {
@@ -63,32 +62,29 @@ afterEach(() => {
 
 function commit(updates: unknown[]) {
   const actions: InlineAction[] = [];
-  offset = storage.commitUpdates(
-    "42",
-    offset,
-    normalizeBatch(updates, "42", "100", time, "mock_bot"),
-    time,
-    { epoch: 0, recover: false, actions, policy },
-  ).last_committed_offset;
+  const batch = normalizeBatch(updates, "42", "100", time, "mock_bot");
+  const cursor = storage.commitUpdates("42", offset, batch, time, { epoch: 0, recover: false, actions, policy });
+  offset = cursor.last_committed_offset;
+
   for (const action of actions) {
-    if (action.kind === "admin_send" || action.kind === "admin_edit") {
-      menu = action;
-      if (action.kind === "admin_send") {
-        menuId++;
-        if (action.token) {
-          storage.bindAdminMenu("42", "100", action.token, String(menuId));
-        }
+    if (action.kind !== "admin_send" && action.kind !== "admin_edit") {
+      continue;
+    }
+
+    menu = action;
+    if (action.kind === "admin_send") {
+      menuId++;
+
+      if (action.token) {
+        storage.bindAdminMenu("42", "100", action.token, String(menuId));
       }
     }
   }
+
   return actions;
 }
-function messageUpdate(
-  text?: string,
-  extra: Record<string, unknown> = {},
-  from = owner,
-  chatType = "private",
-) {
+
+function messageUpdate(text?: string, extra: Record<string, unknown> = {}, from = owner, chatType = "private") {
   const id = ++sequence;
   return {
     update_id: id,
@@ -101,13 +97,15 @@ function messageUpdate(
     },
   };
 }
+
 function runCommand(text: string) {
-  return commit([
-    messageUpdate(text, {
-      entities: [{ type: "bot_command", offset: 0, length: text.split(" ")[0]?.length }],
-    }),
-  ]);
+  const length = text.split(" ")[0]?.length;
+  const entity = { type: "bot_command", offset: 0, length };
+  const command = messageUpdate(text, { entities: [entity] });
+
+  return commit([command]);
 }
+
 function callback(data: string, id = menuId, from = owner, chatId = 100, sender = bot, extra = {}) {
   return {
     update_id: ++sequence,
@@ -124,18 +122,21 @@ function callback(data: string, id = menuId, from = owner, chatId = 100, sender 
     },
   };
 }
+
 function data(label: string) {
-  const button = menu?.keyboard.inline_keyboard
-    .flat()
-    .find((candidate) => "callback_data" in candidate && candidate.text === label);
+  const buttons = menu?.keyboard.inline_keyboard.flat();
+  const button = buttons?.find((candidate) => "callback_data" in candidate && candidate.text === label);
+
   if (!button || !("callback_data" in button)) {
     throw new Error(`missing ${label}`);
   }
   return button.callback_data;
 }
+
 function click(label: string) {
   return commit([callback(data(label))]);
 }
+
 function connection(enabled = true, can_reply = true) {
   return {
     update_id: ++sequence,
@@ -147,6 +148,7 @@ function connection(enabled = true, can_reply = true) {
     },
   };
 }
+
 function incoming(text: string, id = ++sequence) {
   return {
     update_id: sequence,
@@ -160,6 +162,7 @@ function incoming(text: string, id = ++sequence) {
     },
   };
 }
+
 function chat() {
   const conversation = storage.getConversation(ordinary);
   if (!conversation) {
@@ -167,6 +170,7 @@ function chat() {
   }
   return conversation;
 }
+
 function jobCount() {
   using database = new Database(databasePath);
   return database.prepare("SELECT COUNT(*) AS count FROM jobs").get()?.count;
@@ -176,6 +180,7 @@ test("start and settings respond once, owner commands with username, other bot a
   const update = messageUpdate("/start@mock_bot", {
     entities: [{ type: "bot_command", offset: 0, length: 15 }],
   });
+
   expect(commit([update])[0]).toMatchObject({
     kind: "admin_send",
     text: expect.stringContaining("Привет"),
@@ -183,6 +188,7 @@ test("start and settings respond once, owner commands with username, other bot a
   expect(commit([update])).toEqual([]);
   expect(storage.history(chat().id)).toEqual([]);
   expect(jobCount()).toBe(0);
+
   expect(runCommand("/settings@another_bot")).toEqual([]);
   expect(runCommand("/unknown")[0]).toMatchObject({
     text: expect.stringContaining("Неизвестная"),
@@ -190,14 +196,15 @@ test("start and settings respond once, owner commands with username, other bot a
   expect(runCommand("/settings")[0]).toMatchObject({
     text: expect.stringContaining("70%"),
   });
-  expect(
-    commit([messageUpdate("/clear", {}, peer), messageUpdate("/settings", {}, owner, "group")]),
-  ).toEqual([]);
+
+  expect(commit([messageUpdate("/clear", {}, peer), messageUpdate("/settings", {}, owner, "group")])).toEqual([]);
   expect(jobCount()).toBe(0);
 });
+
 test("menu callbacks bind exact message, owner, bot, expiry, one-time token, and UTF-8 size", () => {
   runCommand("/settings");
   const token = data("❤️ Реакции");
+
   for (const unauthorizedUpdate of [
     callback(token, menuId + 1),
     callback(token, menuId, peer),
@@ -206,10 +213,9 @@ test("menu callbacks bind exact message, owner, bot, expiry, one-time token, and
     callback(token, menuId, owner, 100, bot, { business_connection_id: "biz" }),
     callback("ig:fake:0"),
   ]) {
-    expect(commit([unauthorizedUpdate])).toEqual([
-      { kind: "callback", callbackId: unauthorizedUpdate.callback_query.id, valid: false },
-    ]);
+    expect(commit([unauthorizedUpdate])).toEqual([{ kind: "callback", callbackId: unauthorizedUpdate.callback_query.id, valid: false }]);
   }
+
   const valid = callback(token);
   expect(commit([valid])).toMatchObject([
     { kind: "callback", valid: true },
@@ -235,61 +241,66 @@ test("preferences persist, global reaction disable wins and defaults restore", a
   });
   storage.close();
   storage = Storage.open(databasePath);
+
   const newMessage = messageUpdate("Hello");
   commit([newMessage]);
   const transport = { setMessageReaction: vi.fn(async () => true) };
-  expect(
-    await reactToOrdinaryMessage(
-      storage,
-      transport,
-      { reactionsEnabled: true, reactionProbability: 1 },
-      "100",
-      ordinary,
-      String(newMessage.message.message_id),
-      0,
-      "🔥",
-      new AbortController().signal,
-    ),
-  ).toBe(false);
+  const messageId = String(newMessage.message.message_id);
+  const signal = new AbortController().signal;
+
+  const sent = await reactToOrdinaryMessage(storage, transport, ALWAYS_REACT, "100", ordinary, messageId, 0, "🔥", signal);
+
+  expect(sent).toBe(false);
   expect(transport.setMessageReaction).not.toHaveBeenCalled();
+
   click("По умолчанию");
+
   expect(storage.getPreferences("42", "100")).toMatchObject({
     reactionsEnabled: null,
     reactionProbability: null,
   });
-  policy = { ...defaultPolicy, reactionsEnabled: false };
+  policy = { ...DEFAULT_POLICY, reactionsEnabled: false };
   runCommand("/settings");
   click("❤️ Реакции");
   click("Включить");
   expect(menu?.text).toContain("Глобально отключены");
 });
+
 test("business discovery does not retain denied text, menu grants and forbids prospectively", () => {
   commit([connection(), incoming("private denied")]);
   const conversation = storage.getConversation(business);
   if (!conversation) {
     throw new Error("missing business");
   }
+
   expect(storage.history(conversation.id)).toEqual([]);
   expect(jobCount()).toBe(0);
+
   runCommand("/settings");
   click("👥 Business-диалоги");
   expect(menu?.text).toContain("только разрешённые");
+
   click("⛔ Guest");
   click("Разрешить");
   commit([incoming("new allowed")]);
-  expect(storage.history(conversation.id).map((inputMessage) => inputMessage.content)).toEqual([
-    "new allowed",
-  ]);
-  const job = storage.getJob(storage.history(conversation.id)[0]?.turn_id ?? "");
+
+  const history = storage.history(conversation.id);
+  expect(history.map((message) => message.content)).toEqual(["new allowed"]);
+
+  const job = storage.getJob(history[0]?.turn_id ?? "");
   expect(job?.status).toBe("queued");
+
   click("Запретить");
   expect(storage.getJob(job?.id ?? "")?.status).toBe("cancelled");
+
   commit([incoming("later denied")]);
   expect(storage.history(conversation.id)).toHaveLength(1);
+
   storage.close();
   storage = Storage.open(databasePath);
   expect(storage.getSettings(conversation.id)?.allow_auto).toBe(false);
 });
+
 test("business all policy must be explicit and individual denial wins", () => {
   commit([connection(), incoming("not stored")]);
   runCommand("/settings");
@@ -307,6 +318,7 @@ test("business all policy must be explicit and individual denial wins", () => {
   commit([incoming("explicit denied")]);
   expect(storage.history(conversation.id)).toHaveLength(1);
 });
+
 test("transcription waits, survives restart, claims one media job, cancel and expiry", () => {
   runCommand("/transcribe");
   storage.close();
@@ -319,11 +331,7 @@ test("transcription waits, survives restart, claims one media job, cancel and ex
   });
   expect(commit([audio])).toEqual([]);
   const conversation = chat();
-  expect(
-    storage.getJob(
-      JSON.stringify([conversation.id, String(audio.message.message_id), "transcribe"]),
-    )?.payload,
-  ).toEqual({
+  expect(storage.getJob(JSON.stringify([conversation.id, String(audio.message.message_id), "transcribe"]))?.payload).toEqual({
     file_id: "synthetic-voice",
     kind: "voice",
     messageId: String(audio.message.message_id),
@@ -337,6 +345,7 @@ test("transcription waits, survives restart, claims one media job, cancel and ex
   commit([messageUpdate(undefined, { audio: { file_id: "expired" } })]);
   expect(jobCount()).toBe(1);
 });
+
 test("reply transcription accepts owner media, rejects reply from other users", () => {
   const media = {
     message_id: 555,
@@ -356,13 +365,12 @@ test("reply transcription accepts owner media, rejects reply from other users", 
   ]);
   expect(jobCount()).toBe(1);
 });
+
 test("clear requires one-time confirmation, scrubs payload/outbox and preserves settings/technical ids", () => {
   const inputMessage = messageUpdate("user content");
   commit([inputMessage]);
   const conversation = chat();
-  const job = storage.getJob(
-    JSON.stringify([conversation.id, String(inputMessage.message.message_id)]),
-  );
+  const job = storage.getJob(JSON.stringify([conversation.id, String(inputMessage.message.message_id)]));
   if (!job) {
     throw new Error("missing job");
   }
@@ -399,6 +407,7 @@ test("clear requires one-time confirmation, scrubs payload/outbox and preserves 
   expect(storage.history(conversation.id)).toEqual([]);
   expect(storage.hasUpdate("42", String(inputMessage.update_id))).toBe(true);
 });
+
 test("clear all removes inline correlation even without an Inline conversation; other bot unaffected", () => {
   const other = storage.createConversation({ ...ordinary, bot_id: "43" }, time);
   storage.addMessage({
@@ -422,23 +431,17 @@ test("clear all removes inline correlation even without an Inline conversation; 
   click("Вся память");
   click("Подтвердить очистку");
   using database = new Database(databasePath);
-  expect(
-    database.prepare("SELECT COUNT(*) AS count FROM inline_queries WHERE bot_id='42'").get()?.count,
-  ).toBe(0);
+  expect(database.prepare("SELECT COUNT(*) AS count FROM inline_queries WHERE bot_id='42'").get()?.count).toBe(0);
   expect(storage.history(other.id)[0]?.content).toBe("other");
   expect(database.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
   expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 });
+
 test("probability sample is fixed and stable at 70%, with endpoints and invalid values", () => {
-  const ids = Array.from({ length: 10000 }, (_, index) => [
-    "42",
-    "ordinary",
-    "",
-    "fixed-conversation",
-    String(index),
-    "0",
-  ]);
+  const ids = Array.from({ length: 10000 }, (_, index) => ["42", "ordinary", "", "fixed-conversation", String(index), "0"]);
+
   const count = ids.filter((id) => probabilityAllows(id, 0.7)).length;
+
   expect(count).toBe(6962);
   expect(count).toBeGreaterThan(6800);
   expect(count).toBeLessThan(7200);
@@ -447,26 +450,29 @@ test("probability sample is fixed and stable at 70%, with endpoints and invalid 
   expect(probabilityAllows(ids[0] ?? [], NaN)).toBe(false);
   expect(probabilityAllows(ids[0] ?? [], 1.1)).toBe(false);
 });
+
 test("decision persisted across restart and generation invalidation", () => {
   const inputMessage = messageUpdate("hello");
   commit([inputMessage]);
   const id = String(inputMessage.message.message_id);
   const result = storage.reactionDecision(ordinary, id, 0, 0.7);
+
   storage.close();
   storage = Storage.open(databasePath);
+
   expect(storage.reactionDecision(ordinary, id, 0, result ? 0.01 : 1)).toBe(result);
+
   storage.clearHistory(chat().id, time);
   expect(storage.reactionDecision(ordinary, id, 0, 1)).toBe(false);
 });
+
 test("gateway sends menu after commit, binds the actual returned message and edits on callback", async () => {
   const controller = new AbortController();
   let calls = 0;
   let actionData = "";
   const send = vi.fn(async (_id: string, _text: string, keyboard: AdminResponse["keyboard"]) => {
     expect(storage.getCursor("42")?.last_committed_offset).toBe("2");
-    const button = keyboard.inline_keyboard
-      .flat()
-      .find((candidate) => candidate.text === "❤️ Реакции");
+    const button = keyboard.inline_keyboard.flat().find((candidate) => candidate.text === "❤️ Реакции");
     if (!button || !("callback_data" in button)) {
       throw new Error("missing callback");
     }
@@ -519,15 +525,13 @@ test("admin transport uses ordinary chat id and keyboard, edit not modified is s
       description: "Bad Request: message is not modified",
     }),
   );
-  expect(await transport.editAdminMessage("100", 1, "text", { inline_keyboard: [] }, signal)).toBe(
-    true,
-  );
+  expect(await transport.editAdminMessage("100", 1, "text", { inline_keyboard: [] }, signal)).toBe(true);
   expect(fake).toHaveBeenCalledTimes(2);
 });
 
 test("tool permissions cannot override global disable or silently grant Business access", () => {
   policy = {
-    ...defaultPolicy,
+    ...DEFAULT_POLICY,
     tools: { tavily: true, wikipedia: false, deepl: false },
   };
   commit([connection(), incoming("denied")]);
@@ -536,9 +540,7 @@ test("tool permissions cannot override global disable or silently grant Business
   click("⛔ Guest");
   click("Инструменты");
   click("wikipedia: недоступен");
-  expect(
-    menu?.keyboard.inline_keyboard.flat().some((button) => button.text === "wikipedia: недоступен"),
-  ).toBe(true);
+  expect(menu?.keyboard.inline_keyboard.flat().some((button) => button.text === "wikipedia: недоступен")).toBe(true);
   click("tavily: вкл");
   const conversation = storage.getConversation(business);
   if (!conversation) {
@@ -567,7 +569,8 @@ test("clear Business preserves sent status, scrubs completed output and leaves O
   if (!conversation) {
     throw new Error("missing business");
   }
-  const job = storage.getJob(storage.history(conversation.id)[0]?.turn_id ?? "");
+  const history = storage.history(conversation.id);
+  const job = storage.getJob(history[0]?.turn_id ?? "");
   if (!job) {
     throw new Error("missing business job");
   }
@@ -613,9 +616,7 @@ test("clear transaction rolls back generation, messages and callback token when 
   const confirmation = callback(data("Подтвердить очистку"));
   {
     using database = new Database(databasePath);
-    database.exec(
-      "CREATE TRIGGER fail_clear BEFORE DELETE ON messages BEGIN SELECT RAISE(ABORT,'synthetic'); END;",
-    );
+    database.exec("CREATE TRIGGER fail_clear BEFORE DELETE ON messages BEGIN SELECT RAISE(ABORT,'synthetic'); END;");
   }
   expect(() => commit([confirmation])).toThrow("synthetic");
   expect(storage.getConversation(ordinary)?.generation).toBe(0);
@@ -639,18 +640,9 @@ test("uncertain reaction outcome never retries", async () => {
     }),
   };
   const signal = new AbortController().signal;
-  const attempt = () =>
-    reactToOrdinaryMessage(
-      storage,
-      transport,
-      { reactionsEnabled: true, reactionProbability: 1 },
-      "100",
-      ordinary,
-      String(inputMessage.message.message_id),
-      0,
-      "🔥",
-      signal,
-    );
+  const messageId = String(inputMessage.message.message_id);
+  const attempt = () => reactToOrdinaryMessage(storage, transport, ALWAYS_REACT, "100", ordinary, messageId, 0, "🔥", signal);
+
   await expect(attempt()).rejects.toThrow("uncertain");
   expect(await attempt()).toBe(false);
   expect(transport.setMessageReaction).toHaveBeenCalledOnce();
@@ -661,30 +653,25 @@ test("v3 migration preserves existing conversation, settings and cursor", () => 
   {
     using database = new Database(oldPath);
     migrate(database, migrations.slice(0, 3));
-    database
-      .prepare(
-        `
-      INSERT INTO conversations(id, bot_id, mode, connection_id, scope_id, updated_at)
+    const insertConversation = `
+      INSERT INTO conversations (id, bot_id, mode, connection_id, scope_id, updated_at)
       VALUES (?, ?, ?, ?, ?, ?)
-    `,
-      )
-      .run("existing", "42", "ordinary", "", "100", now);
-    database
-      .prepare(`
-      INSERT INTO chat_settings (conversation_id, allow_auto, tool_policy,
-        owner_pause, style, retention)
+    `;
+    const insertSettings = `
+      INSERT INTO chat_settings (conversation_id, allow_auto, tool_policy, owner_pause, style, retention)
       VALUES (?, ?, ?, ?, ?, ?)
-    `)
-      .run("existing", 1, '{"tavily":false,"wikipedia":false,"deepl":false}', 0, "{}", "{}");
-    database
-      .prepare(
-        `
-      INSERT INTO polling_cursor(bot_id, last_committed_offset, updated_at, epoch)
+    `;
+    const insertCursor = `
+      INSERT INTO polling_cursor (bot_id, last_committed_offset, updated_at, epoch)
       VALUES (?, ?, ?, ?)
-    `,
-      )
-      .run("42", "13", now, 0);
+    `;
+
+    const tools = '{"tavily":false,"wikipedia":false,"deepl":false}';
+    database.prepare(insertConversation).run("existing", "42", "ordinary", "", "100", now);
+    database.prepare(insertSettings).run("existing", 1, tools, 0, "{}", "{}");
+    database.prepare(insertCursor).run("42", "13", now, 0);
   }
+
   const upgraded = Storage.open(oldPath);
   try {
     expect(upgraded.diagnostics().schemaVersion).toBe(4);
@@ -710,15 +697,15 @@ test("a failed batch rolls back the preference, menu, registration and cursor to
   const previous = storage.getCursor("42");
 
   using database = new Database(databasePath);
-  database.exec(`
+  const failAfterPreference = `
     CREATE TRIGGER fail_after_preference BEFORE INSERT ON processed_updates
-    WHEN EXISTS (SELECT 1 FROM bot_preferences WHERE reaction_probability=0.25)
+    WHEN EXISTS (SELECT 1 FROM bot_preferences WHERE reaction_probability = 0.25)
     BEGIN SELECT RAISE(ABORT,'after preference change'); END;
-  `);
+  `;
+  database.exec(failAfterPreference);
 
-  expect(() =>
-    storage.commitUpdates("42", offset, batch, time, { epoch: 0, recover: false, actions, policy }),
-  ).toThrow("after preference change");
+  const options = { epoch: 0, recover: false, actions, policy };
+  expect(() => storage.commitUpdates("42", offset, batch, time, options)).toThrow("after preference change");
 
   expect(actions).toEqual([]);
   expect(storage.getCursor("42")).toEqual(previous);
@@ -740,17 +727,7 @@ function reactionAttempt() {
   const signal = new AbortController().signal;
 
   function attempt(reactionProbability: number, reactionsEnabled = true) {
-    return reactToOrdinaryMessage(
-      storage,
-      transport,
-      { reactionsEnabled, reactionProbability },
-      "100",
-      ordinary,
-      messageId,
-      0,
-      "🔥",
-      signal,
-    );
+    return reactToOrdinaryMessage(storage, transport, { reactionsEnabled, reactionProbability }, "100", ordinary, messageId, 0, "🔥", signal);
   }
 
   return { attempt, transport, messageId, incoming };
@@ -773,9 +750,7 @@ test("0% persists a refusal across restart and a later 100% setting", async () =
   expect(transport.setMessageReaction).not.toHaveBeenCalled();
 
   using database = new Database(databasePath);
-  expect(database.prepare("SELECT allowed FROM reaction_decisions").all()).toEqual([
-    { allowed: 0 },
-  ]);
+  expect(database.prepare("SELECT allowed FROM reaction_decisions").all()).toEqual([{ allowed: 0 }]);
   expect(database.prepare("SELECT job_id FROM reaction_claims").all()).toEqual([]);
 
   const fresh = reactionAttempt();
@@ -792,26 +767,21 @@ test("current zero probability blocks an earlier positive decision without claim
   expect(transport.setMessageReaction).not.toHaveBeenCalled();
 
   using database = new Database(databasePath);
-  expect(database.prepare("SELECT allowed FROM reaction_decisions").all()).toEqual([
-    { allowed: 1 },
-  ]);
+  expect(database.prepare("SELECT allowed FROM reaction_decisions").all()).toEqual([{ allowed: 1 }]);
   expect(database.prepare("SELECT job_id FROM reaction_claims").all()).toEqual([]);
 });
 
-test.each([NaN, Infinity, -Infinity, -0.01, 1.01])(
-  "invalid probability %s creates no decision or claim",
-  async (probability) => {
-    const { attempt, messageId, transport } = reactionAttempt();
+test.each([NaN, Infinity, -Infinity, -0.01, 1.01])("invalid probability %s creates no decision or claim", async (probability) => {
+  const { attempt, messageId, transport } = reactionAttempt();
 
-    expect(await attempt(probability)).toBe(false);
-    expect(storage.reactionDecision(ordinary, messageId, 0, probability)).toBe(false);
-    expect(transport.setMessageReaction).not.toHaveBeenCalled();
+  expect(await attempt(probability)).toBe(false);
+  expect(storage.reactionDecision(ordinary, messageId, 0, probability)).toBe(false);
+  expect(transport.setMessageReaction).not.toHaveBeenCalled();
 
-    using database = new Database(databasePath);
-    expect(database.prepare("SELECT allowed FROM reaction_decisions").all()).toEqual([]);
-    expect(database.prepare("SELECT job_id FROM reaction_claims").all()).toEqual([]);
-  },
-);
+  using database = new Database(databasePath);
+  expect(database.prepare("SELECT allowed FROM reaction_decisions").all()).toEqual([]);
+  expect(database.prepare("SELECT job_id FROM reaction_claims").all()).toEqual([]);
+});
 
 test("global and user switches block a saved approval without reserving a send", async () => {
   const { attempt, messageId, transport } = reactionAttempt();
@@ -844,31 +814,24 @@ test("duplicate delivery reuses one decision and one claim after restart", async
   expect(transport.setMessageReaction).toHaveBeenCalledOnce();
 
   using database = new Database(databasePath);
-  expect(database.prepare("SELECT allowed FROM reaction_decisions").all()).toEqual([
-    { allowed: 1 },
-  ]);
+  expect(database.prepare("SELECT allowed FROM reaction_decisions").all()).toEqual([{ allowed: 1 }]);
   expect(database.prepare("SELECT job_id FROM reaction_claims").all()).toHaveLength(1);
 });
 
-test.each(["cancelled", "sent", "uncertain", "dead"])(
-  "a %s job cannot resume or get a new decision",
-  async (status) => {
-    const approved = reactionAttempt();
-    const undecided = reactionAttempt();
-    expect(storage.reactionDecision(ordinary, approved.messageId, 0, 1)).toBe(true);
+test.each(["cancelled", "sent", "uncertain", "dead"])("a %s job cannot resume or get a new decision", async (status) => {
+  const approved = reactionAttempt();
+  const undecided = reactionAttempt();
+  expect(storage.reactionDecision(ordinary, approved.messageId, 0, 1)).toBe(true);
 
-    using database = new Database(databasePath);
-    database.prepare("UPDATE jobs SET status=?").run(status);
+  using database = new Database(databasePath);
+  database.prepare("UPDATE jobs SET status=?").run(status);
 
-    expect(await approved.attempt(1, false)).toBe(false);
-    expect(await approved.attempt(1)).toBe(false);
-    expect(await undecided.attempt(1)).toBe(false);
-    expect(database.prepare("SELECT allowed FROM reaction_decisions").all()).toEqual([
-      { allowed: 1 },
-    ]);
-    expect(database.prepare("SELECT job_id FROM reaction_claims").all()).toEqual([]);
-  },
-);
+  expect(await approved.attempt(1, false)).toBe(false);
+  expect(await approved.attempt(1)).toBe(false);
+  expect(await undecided.attempt(1)).toBe(false);
+  expect(database.prepare("SELECT allowed FROM reaction_decisions").all()).toEqual([{ allowed: 1 }]);
+  expect(database.prepare("SELECT job_id FROM reaction_claims").all()).toEqual([]);
+});
 
 test("clearing memory invalidates an approval before the public send", async () => {
   const { attempt, messageId, transport } = reactionAttempt();
@@ -889,14 +852,12 @@ test("closing settings invalidates the previous keyboard and replaying the comma
 
   expect(menu?.text).toBe("Меню закрыто.");
   expect(menu?.keyboard.inline_keyboard).toEqual([]);
-  expect(commit([callback(previousButton)])).toEqual([
-    { kind: "callback", callbackId: String(sequence), valid: false },
-  ]);
+  expect(commit([callback(previousButton)])).toEqual([{ kind: "callback", callbackId: String(sequence), valid: false }]);
   expect(commit([{ ...command, update_id: ++sequence }])).toEqual([]);
 });
 
 test("changing Inline tools keeps the Ordinary tool policy independent", () => {
-  policy = { ...defaultPolicy, tools: { ...defaultPolicy.tools, tavily: true } };
+  policy = { ...DEFAULT_POLICY, tools: { ...DEFAULT_POLICY.tools, tavily: true } };
   runCommand("/settings");
 
   click("🛠 Инструменты");
@@ -946,12 +907,9 @@ test("Business pagination shows each owned dialogue once and restores the first 
   expect(labels()).toEqual(firstPage);
 });
 
-test.each([
-  "business_connection",
-  "deleted_business_messages",
-  "chosen_inline_result",
-  "callback_query",
-])("malformed %s updates are recorded without jobs or actions", (type) => {
+const malformedUpdateTypes = ["business_connection", "deleted_business_messages", "chosen_inline_result", "callback_query"];
+
+test.each(malformedUpdateTypes)("malformed %s updates are recorded without jobs or actions", (type) => {
   const update = { update_id: ++sequence, [type]: {} };
   const batch = normalizeBatch([update], "42", "100", time, "mock_bot");
 
@@ -966,12 +924,7 @@ test("a Business message without a connection cannot enter ordinary memory", () 
   const { business_connection_id, ...message } = update.business_message;
   expect(business_connection_id).toBe("biz");
 
-  const batch = normalizeBatch(
-    [{ update_id: sequence, business_message: message }],
-    "42",
-    "100",
-    time,
-  );
+  const batch = normalizeBatch([{ update_id: sequence, business_message: message }], "42", "100", time);
   expect(batch[0]?.update.disposition).toBe("invalid");
   expect(batch[0]?.incoming).toBeUndefined();
 });

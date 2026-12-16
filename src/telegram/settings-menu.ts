@@ -1,445 +1,334 @@
 import { randomUUID } from "node:crypto";
 import { z as zod } from "zod";
-import type { ConversationIdentity } from "../storage/models.ts";
+import { CONVERSATION_MODE, DEFAULT_REACTION_PROBABILITY, DIALOG_PAGE_SIZE, EVENT, RESPONSE, TOOL } from "../constants.ts";
+import type { Preferences } from "../preferences.ts";
 import type { AdminStore } from "../storage/settings.ts";
-import {
-  type AdminEvent,
-  type AdminPolicy,
-  type MenuAction,
-  type MenuView,
-  menuAction,
-  menuLifetime,
-} from "./commands.ts";
+import { type AdminEvent, type AdminPolicy, type MenuAction, type MenuView, menuAction, type PageAction } from "./commands.ts";
+import { CALLBACK_PREFIX, CLEAR_SCOPE, COMMAND, MENU_ACTION, MENU_LIFETIME_MS, PAGE } from "./constants.ts";
 import type { InlineAction } from "./events.ts";
+import { BUTTON, businessText, dialogLabel, dialogText, MENU_TITLE, MESSAGE, memoryCleared, reactionsText, settingsText, toolLabel } from "./messages.ts";
+
+type MenuButton = MenuView["buttons"][number][number];
+type DialogAction = Extract<MenuAction, { id: string }>;
+type MenuContext = { store: AdminStore; botId: string; ownerId: string; now: number; policy: AdminPolicy };
 
 const choicesSchema = zod.array(menuAction);
+const CALLBACK_PATTERN = new RegExp(`^${CALLBACK_PREFIX}([a-f0-9]{32}):(\\d{1,3})$`);
+const TOOL_NAMES = Object.values(TOOL);
 
-function toolStatus(available: boolean, enabled: boolean) {
-  if (!available) {
-    return "недоступен";
-  }
-
-  return enabled ? "вкл" : "выкл";
+function view(page: PageAction["page"], label: string): MenuButton {
+  return { label, action: { kind: MENU_ACTION.VIEW, page } };
 }
 
-function dialogLabel(name: string | undefined, scopeId: string, allowed: boolean) {
-  return `${allowed ? "✅" : "⛔"} ${name || `Диалог ${scopeId}`}`;
+const BACK = [view(PAGE.SETTINGS, BUTTON.BACK)];
+
+const TRANSCRIBE_BUTTON: MenuButton = { label: BUTTON.TRANSCRIBE, action: { kind: MENU_ACTION.TRANSCRIBE } };
+const START_BUTTONS: MenuView["buttons"] = [[view(PAGE.SETTINGS, BUTTON.SETTINGS)], [TRANSCRIBE_BUTTON], [view(PAGE.MEMORY, BUTTON.CLEAR_MEMORY)]];
+
+const SETTINGS_BUTTONS: MenuView["buttons"] = [
+  [view(PAGE.BUSINESS, BUTTON.BUSINESS)],
+  [view(PAGE.REACTIONS, BUTTON.REACTIONS)],
+  [view(PAGE.MEMORY, BUTTON.MEMORY)],
+  [view(PAGE.TOOLS, BUTTON.TOOLS)],
+  [{ label: BUTTON.CLOSE, action: { kind: MENU_ACTION.CLOSE } }],
+];
+
+function probabilityButton(value: number): MenuButton {
+  return { label: `${value * 100}%`, action: { kind: MENU_ACTION.REACTION_PROBABILITY, value } };
 }
 
-const view = (
-  page: "start" | "settings" | "business" | "reactions" | "memory" | "tools",
-  label: string,
-) => ({ label, action: { kind: "view", page } satisfies MenuAction });
-const back = [view("settings", "Назад")];
+const REACTION_BUTTONS: MenuView["buttons"] = [
+  [
+    { label: BUTTON.ENABLE, action: { kind: MENU_ACTION.REACTIONS_ENABLED, enabled: true } },
+    { label: BUTTON.DISABLE, action: { kind: MENU_ACTION.REACTIONS_ENABLED, enabled: false } },
+  ],
+  [0, 0.25, 0.5].map(probabilityButton),
+  [DEFAULT_REACTION_PROBABILITY, 0.9, 1].map(probabilityButton),
+  [{ label: BUTTON.RESET, action: { kind: MENU_ACTION.RESET_REACTIONS } }],
+  BACK,
+];
 
-function buildMenu(
-  store: AdminStore,
-  botId: string,
-  ownerId: string,
-  action: MenuAction,
-  now: number,
-  policy: AdminPolicy,
-): MenuView {
-  if (action.kind === "close") {
-    return { text: "Меню закрыто.", buttons: [] };
-  }
-  if (action.kind === "transcribe") {
-    store.pending(store.ordinary(botId, ownerId, now), ownerId, now);
-    return {
-      text: "Отправьте голосовое или аудиосообщение в течение 15 минут. Распознавание будет доступно после подключения STT.",
-      buttons: [back],
-    };
-  }
-  if (action.kind === "business_policy") {
-    const preferencesSnapshot = store.getPreferences(botId, ownerId);
-    store.savePreferences(botId, ownerId, {
-      ...preferencesSnapshot,
-      businessAll: action.all,
-    });
-    if (!action.all && preferencesSnapshot.businessAll) {
-      store.revokeInherited(botId, ownerId, now);
-    }
+const MEMORY_BUTTONS: MenuView["buttons"] = [
+  [{ label: BUTTON.ORDINARY, action: { kind: MENU_ACTION.CONFIRM, scope: CLEAR_SCOPE.ORDINARY } }],
+  [{ label: BUTTON.INLINE, action: { kind: MENU_ACTION.CONFIRM, scope: CLEAR_SCOPE.INLINE } }],
+  [view(PAGE.BUSINESS, BUTTON.SELECT_DIALOG)],
+  [{ label: BUTTON.ALL_MEMORY, action: { kind: MENU_ACTION.CONFIRM, scope: CLEAR_SCOPE.ALL } }],
+  BACK,
+];
 
-    return buildMenu(store, botId, ownerId, { kind: "view", page: "business" }, now, policy);
-  }
-  if (
-    action.kind === "reactions_enabled" ||
-    action.kind === "reaction_probability" ||
-    action.kind === "reset_reactions"
-  ) {
-    const preferences = store.getPreferences(botId, ownerId);
+function businessMenu(context: MenuContext, offset: number, preferences: Preferences): MenuView {
+  const { store, botId, ownerId } = context;
+  const dialogs = store.dialogList(botId, ownerId, offset);
+  const { active, disabled, canReply } = store.connectionCounts(botId, ownerId);
+  const text = businessText(active, disabled, canReply, preferences.businessAll);
 
-    if (action.kind === "reset_reactions") {
-      preferences.reactionsEnabled = null;
-      preferences.reactionProbability = null;
-    } else if (action.kind === "reaction_probability") {
-      preferences.reactionProbability = action.value;
-    } else {
-      preferences.reactionsEnabled = action.enabled;
-    }
-
-    store.savePreferences(botId, ownerId, preferences);
-    return buildMenu(store, botId, ownerId, { kind: "view", page: "reactions" }, now, policy);
-  }
-  if (
-    action.kind === "dialog" ||
-    action.kind === "dialog_access" ||
-    action.kind === "tools" ||
-    action.kind === "tool"
-  ) {
-    const conversation = store.ownedConversation(botId, ownerId, action.id);
-    if (!conversation) {
-      return { text: "Диалог недоступен.", buttons: [back] };
-    }
-    const settings = store.settingsOrDefault(conversation, ownerId, policy);
-    if (action.kind === "dialog_access") {
-      if (conversation.mode !== "business") {
-        return { text: "Недоступно.", buttons: [back] };
-      }
-      store.saveSettings({ ...settings, allow_auto: action.enabled });
-      if (!action.enabled && settings.allow_auto) {
-        store.incrementGeneration(conversation.id, now);
-      }
-      return buildMenu(store, botId, ownerId, { kind: "dialog", id: conversation.id }, now, policy);
-    }
-    if (action.kind === "tool") {
-      if (policy.tools[action.name]) {
-        store.saveToolSettings(conversation, settings, {
-          ...settings.tool_policy,
-          [action.name]: action.enabled,
-        });
-      }
-      return buildMenu(store, botId, ownerId, { kind: "tools", id: conversation.id }, now, policy);
-    }
-    if (action.kind === "tools") {
-      const names = ["tavily", "wikipedia", "deepl"] as const;
-      const buttons = names.map((name) => [
-        {
-          label: `${name}: ${toolStatus(policy.tools[name], settings.tool_policy[name])}`,
-          action: {
-            kind: "tool",
-            id: conversation.id,
-            name,
-            enabled: !settings.tool_policy[name],
-          } satisfies MenuAction,
-        },
-      ]);
-      return {
-        text: "🛠 Разрешения инструментов (интеграция ещё не подключена)",
-        buttons: [...buttons, back],
-      };
-    }
-    const connection = store.getBusinessConnection(botId, conversation.connection_id);
-    return {
-      text: `${dialogLabel(store.displayName(conversation.id), conversation.scope_id, settings.allow_auto)}
-Подключение: ${connection?.enabled ? "активно" : "отключено"}
-Право ответа: ${connection?.rights.can_reply ? "да" : "нет"}
-Ручная пауза: ${settings.owner_pause ? "да" : "нет"}`,
-      buttons: [
-        [
-          {
-            label: "Разрешить",
-            action: { kind: "dialog_access", id: conversation.id, enabled: true },
-          },
-          {
-            label: "Запретить",
-            action: { kind: "dialog_access", id: conversation.id, enabled: false },
-          },
-        ],
-        [{ label: "Инструменты", action: { kind: "tools", id: conversation.id } }],
-        [
-          {
-            label: "Очистить память",
-            action: { kind: "confirm", scope: "business", id: conversation.id },
-          },
-        ],
-        [view("business", "Назад")],
-      ],
-    };
-  }
-
-  if (action.kind === "confirm" || action.kind === "clear") {
-    const scope = action.scope;
-    const target =
-      scope === "business" && action.id
-        ? store.ownedConversation(botId, ownerId, action.id)
-        : undefined;
-    if (scope === "business" && target?.mode !== "business") {
-      return { text: "Диалог недоступен.", buttons: [back] };
-    }
-    if (action.kind === "confirm") {
-      return {
-        text:
-          scope === "all"
-            ? "Очистить всю локальную память текущего бота? Настройки сохранятся."
-            : "Очистить локальную память выбранного диалога? Настройки сохранятся.",
-        buttons: [
-          [
-            {
-              label: "Подтвердить очистку",
-              action: { ...action, kind: "clear" },
-            },
-            { label: "Отмена", action: { kind: "view", page: "memory" } },
-          ],
-        ],
-      };
-    }
-    const count = store.clearScope(botId, ownerId, scope, target?.id, now);
-
-    return {
-      text: `Локальная память очищена. Диалогов: ${count}. Сообщения в Telegram не удалены.`,
-      buttons: [back],
-    };
-  }
-  if (action.kind !== "view") {
-    return { text: "Недоступно.", buttons: [back] };
-  }
-  return renderPage(store, botId, ownerId, action, now, policy);
-}
-
-function renderPage(
-  store: AdminStore,
-  botId: string,
-  ownerId: string,
-  action: Extract<MenuAction, { kind: "view" }>,
-  now: number,
-  policy: AdminPolicy,
-): MenuView {
-  if (action.page === "start") {
-    return {
-      text: "Привет! Я iigorbot. Управляйте диалогами, реакциями и памятью. AI и распознавание аудио будут подключены позднее.",
-      buttons: [
-        [view("settings", "⚙️ Настройки")],
-        [{ label: "Транскрибация", action: { kind: "transcribe" } }],
-        [view("memory", "🧠 Очистка памяти")],
-      ],
-    };
-  }
-
-  const preferencesSnapshot = store.getPreferences(botId, ownerId);
-  const effective = policy.reactionsEnabled && preferencesSnapshot.reactionsEnabled !== false;
-  const probability = preferencesSnapshot.reactionProbability ?? policy.reactionProbability;
-
-  if (action.page === "settings") {
-    return {
-      text: `⚙️ Настройки iigorbot
-Реакции: ${effective ? "включены" : "отключены"}
-Частота: ${Math.round(probability * 100)}%
-Контекст: ${policy.maxInteractions} взаимодействий`,
-      buttons: [
-        [view("business", "👥 Business-диалоги")],
-        [view("reactions", "❤️ Реакции")],
-        [view("memory", "🧠 Память")],
-        [view("tools", "🛠 Инструменты")],
-        [{ label: "Закрыть", action: { kind: "close" } }],
-      ],
-    };
-  }
-  if (action.page === "reactions") {
-    return {
-      text: `❤️ Реакции: ${effective ? "включены" : "отключены"}
-Частота: ${Math.round(probability * 100)}%
-${policy.reactionsEnabled ? "" : "Глобально отключены.\n"}Доступны в Ordinary. Business и Inline: недоступны.`,
-      buttons: [
-        [
-          {
-            label: "Включить",
-            action: { kind: "reactions_enabled", enabled: true },
-          },
-          {
-            label: "Отключить",
-            action: { kind: "reactions_enabled", enabled: false },
-          },
-        ],
-        [0, 0.25, 0.5].map((value) => ({
-          label: `${value * 100}%`,
-          action: { kind: "reaction_probability", value },
-        })),
-        [0.7, 0.9, 1].map((value) => ({
-          label: `${value * 100}%`,
-          action: { kind: "reaction_probability", value },
-        })),
-        [{ label: "По умолчанию", action: { kind: "reset_reactions" } }],
-        back,
-      ],
-    };
-  }
-
-  if (action.page === "business") {
-    const offset = action.offset ?? 0;
-    const rows = store.dialogList(botId, ownerId, offset);
-    const { active, disabled, canReply } = store.connectionCounts(botId, ownerId);
-
-    const buttons: MenuView["buttons"] = [
-      [
-        {
-          label: "Только разрешённые",
-          action: { kind: "business_policy", all: false },
-        },
-        {
-          label: "Все доступные",
-          action: { kind: "business_policy", all: true },
-        },
-      ],
-      ...rows.slice(0, 6).map((conversation) => {
-        return [
-          {
-            label: dialogLabel(
-              conversation.displayName,
-              conversation.scopeId,
-              conversation.allowed,
-            ),
-            action: { kind: "dialog", id: conversation.id } satisfies MenuAction,
-          },
-        ];
-      }),
-    ];
-    if (offset > 0) {
-      buttons.push([
-        {
-          label: "Предыдущая",
-          action: {
-            kind: "view",
-            page: "business",
-            offset: Math.max(0, offset - 6),
-          },
-        },
-      ]);
-    }
-    if (rows.length > 6) {
-      buttons.push([
-        {
-          label: "Следующая",
-          action: { kind: "view", page: "business", offset: offset + 6 },
-        },
-      ]);
-    }
-    return {
-      text: `👥 Business-диалоги
-Подключения активны: ${active}, отключены: ${disabled}
-С правом ответа: ${canReply}
-Политика: ${preferencesSnapshot.businessAll ? "все доступные" : "только разрешённые"}`,
-      buttons: [...buttons, back],
-    };
-  }
-  if (action.page === "memory") {
-    return {
-      text: "🧠 Память: выберите область очистки.",
-      buttons: [
-        [
-          {
-            label: "Обычный бот",
-            action: { kind: "confirm", scope: "ordinary" },
-          },
-        ],
-        [{ label: "Inline", action: { kind: "confirm", scope: "inline" } }],
-        [view("business", "Выбрать Business-диалог")],
-        [{ label: "Вся память", action: { kind: "confirm", scope: "all" } }],
-        back,
-      ],
-    };
-  }
-  const ordinary = store.ordinary(botId, ownerId, now);
-  const inline = store.createConversation(
-    { bot_id: botId, mode: "inline", connection_id: "", scope_id: ownerId },
-    now,
-  );
-  return {
-    text: "🛠 Инструменты: выберите область.",
-    buttons: [
-      [{ label: "Обычный бот", action: { kind: "tools", id: ordinary.id } }],
-      [{ label: "Inline", action: { kind: "tools", id: inline.id } }],
-      [view("business", "Business-диалоги")],
-      back,
+  const buttons: MenuView["buttons"] = [
+    [
+      { label: BUTTON.ONLY_ALLOWED, action: { kind: MENU_ACTION.BUSINESS_POLICY, all: false } },
+      { label: BUTTON.ALL_AVAILABLE, action: { kind: MENU_ACTION.BUSINESS_POLICY, all: true } },
     ],
-  };
+  ];
+
+  for (const [index, dialog] of dialogs.entries()) {
+    if (index === DIALOG_PAGE_SIZE) {
+      break;
+    }
+
+    const label = dialogLabel(dialog.displayName, dialog.scopeId, dialog.allowed);
+    buttons.push([{ label, action: { kind: MENU_ACTION.DIALOG, id: dialog.id } }]);
+  }
+
+  if (offset > 0) {
+    const previous = Math.max(0, offset - DIALOG_PAGE_SIZE);
+    buttons.push([{ label: BUTTON.PREVIOUS, action: { kind: MENU_ACTION.VIEW, page: PAGE.BUSINESS, offset: previous } }]);
+  }
+
+  if (dialogs.length > DIALOG_PAGE_SIZE) {
+    const next = offset + DIALOG_PAGE_SIZE;
+    buttons.push([{ label: BUTTON.NEXT, action: { kind: MENU_ACTION.VIEW, page: PAGE.BUSINESS, offset: next } }]);
+  }
+
+  buttons.push(BACK);
+
+  return { text, buttons };
 }
 
-function respondMenu(
-  store: AdminStore,
-  botId: string,
-  ownerId: string,
-  view: MenuView,
-  now: number,
-  actions: InlineAction[],
-  messageId?: string,
-) {
-  const token = randomUUID().replaceAll("-", "");
-  const choices = view.buttons.flat().map((button) => button.action);
-  store.saveMenu(botId, ownerId, token, messageId, now + menuLifetime, choices);
+function dialogMenu(context: MenuContext, action: DialogAction): MenuView {
+  const { store, botId, ownerId, policy, now } = context;
+  const conversation = store.ownedConversation(botId, ownerId, action.id);
 
-  let buttonIndex = 0;
+  if (!conversation) {
+    return { text: MESSAGE.DIALOG_UNAVAILABLE, buttons: [BACK] };
+  }
+
+  const { id } = conversation;
+  const settings = store.settingsOrDefault(conversation, ownerId, policy);
+
+  if (action.kind === MENU_ACTION.TOOL || action.kind === MENU_ACTION.TOOLS) {
+    let tools = settings.tool_policy;
+
+    if (action.kind === MENU_ACTION.TOOL && policy.tools[action.name]) {
+      tools = { ...tools, [action.name]: action.enabled };
+      store.saveToolSettings(conversation, settings, tools);
+    }
+
+    const buttons: MenuView["buttons"] = [];
+    for (const name of TOOL_NAMES) {
+      const label = toolLabel(name, policy.tools[name], tools[name]);
+      buttons.push([{ label, action: { kind: MENU_ACTION.TOOL, id, name, enabled: !tools[name] } }]);
+    }
+    buttons.push(BACK);
+
+    return { text: MENU_TITLE.PERMISSIONS, buttons };
+  }
+
+  if (action.kind === MENU_ACTION.DIALOG_ACCESS) {
+    if (conversation.mode !== CONVERSATION_MODE.BUSINESS) {
+      return { text: MESSAGE.UNAVAILABLE, buttons: [BACK] };
+    }
+
+    const revoke = settings.allow_auto && !action.enabled;
+    settings.allow_auto = action.enabled;
+    store.saveSettings(settings);
+
+    if (revoke) {
+      store.incrementGeneration(id, now);
+    }
+  }
+
+  const connection = store.getBusinessConnection(botId, conversation.connection_id);
+  const label = dialogLabel(store.displayName(id), conversation.scope_id, settings.allow_auto);
+  const text = dialogText(label, connection?.enabled === true, connection?.rights.can_reply === true, settings.owner_pause);
+  const buttons: MenuView["buttons"] = [
+    [
+      { label: BUTTON.ALLOW, action: { kind: MENU_ACTION.DIALOG_ACCESS, id, enabled: true } },
+      { label: BUTTON.DENY, action: { kind: MENU_ACTION.DIALOG_ACCESS, id, enabled: false } },
+    ],
+    [{ label: BUTTON.DIALOG_TOOLS, action: { kind: MENU_ACTION.TOOLS, id } }],
+    [{ label: BUTTON.CLEAR, action: { kind: MENU_ACTION.CONFIRM, scope: CLEAR_SCOPE.BUSINESS, id } }],
+    [view(PAGE.BUSINESS, BUTTON.BACK)],
+  ];
+
+  return { text, buttons };
+}
+
+function renderPage(context: MenuContext, action: PageAction): MenuView {
+  const { store, botId, ownerId, now, policy } = context;
+
+  switch (action.page) {
+    case PAGE.START:
+      return { text: MESSAGE.WELCOME, buttons: START_BUTTONS };
+    case PAGE.MEMORY:
+      return { text: MENU_TITLE.MEMORY, buttons: MEMORY_BUTTONS };
+    case PAGE.TOOLS: {
+      const ordinary = store.ordinary(botId, ownerId, now);
+      const inline = store.createConversation({ bot_id: botId, mode: CONVERSATION_MODE.INLINE, connection_id: "", scope_id: ownerId }, now);
+      const buttons: MenuView["buttons"] = [
+        [{ label: BUTTON.ORDINARY, action: { kind: MENU_ACTION.TOOLS, id: ordinary.id } }],
+        [{ label: BUTTON.INLINE, action: { kind: MENU_ACTION.TOOLS, id: inline.id } }],
+        [view(PAGE.BUSINESS, BUTTON.DIALOGS)],
+        BACK,
+      ];
+
+      return { text: MENU_TITLE.TOOLS, buttons };
+    }
+  }
+
+  const preferences = store.getPreferences(botId, ownerId);
+
+  if (action.page === PAGE.BUSINESS) {
+    return businessMenu(context, action.offset ?? 0, preferences);
+  }
+  if (action.page === PAGE.REACTIONS) {
+    return { text: reactionsText(preferences, policy), buttons: REACTION_BUTTONS };
+  }
+
+  return { text: settingsText(preferences, policy), buttons: SETTINGS_BUTTONS };
+}
+
+function buildMenu(context: MenuContext, action: MenuAction): MenuView {
+  const { store, botId, ownerId, now, policy } = context;
+
+  switch (action.kind) {
+    case MENU_ACTION.VIEW:
+      return renderPage(context, action);
+    case MENU_ACTION.CLOSE:
+      return { text: MESSAGE.MENU_CLOSED, buttons: [] };
+
+    case MENU_ACTION.TRANSCRIBE: {
+      const conversation = store.ordinary(botId, ownerId, now);
+      store.pending(conversation, ownerId, now);
+
+      return { text: MESSAGE.REQUEST_AUDIO, buttons: [BACK] };
+    }
+
+    case MENU_ACTION.BUSINESS_POLICY: {
+      const preferences = store.getPreferences(botId, ownerId);
+      const revoke = preferences.businessAll && !action.all;
+
+      preferences.businessAll = action.all;
+      store.savePreferences(botId, ownerId, preferences);
+      if (revoke) {
+        store.revokeInherited(botId, ownerId, now);
+      }
+
+      return businessMenu(context, 0, preferences);
+    }
+
+    case MENU_ACTION.DIALOG:
+    case MENU_ACTION.DIALOG_ACCESS:
+    case MENU_ACTION.TOOL:
+    case MENU_ACTION.TOOLS:
+      return dialogMenu(context, action);
+
+    case MENU_ACTION.CONFIRM:
+    case MENU_ACTION.CLEAR: {
+      const { scope, id } = action;
+      const target = scope === CLEAR_SCOPE.BUSINESS && id ? store.ownedConversation(botId, ownerId, id) : undefined;
+
+      if (scope === CLEAR_SCOPE.BUSINESS && target?.mode !== CONVERSATION_MODE.BUSINESS) {
+        return { text: MESSAGE.DIALOG_UNAVAILABLE, buttons: [BACK] };
+      }
+
+      if (action.kind === MENU_ACTION.CONFIRM) {
+        const text = scope === CLEAR_SCOPE.ALL ? MESSAGE.CONFIRM_ALL : MESSAGE.CONFIRM_DIALOG;
+        const confirm: MenuButton = { label: BUTTON.CONFIRM, action: { ...action, kind: MENU_ACTION.CLEAR } };
+
+        return { text, buttons: [[confirm, view(PAGE.MEMORY, BUTTON.CANCEL)]] };
+      }
+
+      const count = store.clearScope(botId, ownerId, scope, target?.id, now);
+
+      return { text: memoryCleared(count), buttons: [BACK] };
+    }
+  }
+
+  const preferences = store.getPreferences(botId, ownerId);
+
+  if (action.kind === MENU_ACTION.RESET_REACTIONS) {
+    preferences.reactionsEnabled = null;
+    preferences.reactionProbability = null;
+  } else if (action.kind === MENU_ACTION.REACTION_PROBABILITY) {
+    preferences.reactionProbability = action.value;
+  } else {
+    preferences.reactionsEnabled = action.enabled;
+  }
+
+  store.savePreferences(botId, ownerId, preferences);
+
+  return { text: reactionsText(preferences, policy), buttons: REACTION_BUTTONS };
+}
+
+function respondMenu(context: MenuContext, menu: MenuView, actions: InlineAction[], messageId?: string) {
+  const { store, botId, ownerId, now } = context;
+  const token = randomUUID().replaceAll("-", "");
+  const choices: MenuAction[] = [];
+  const keyboard = menu.buttons.map((row) =>
+    row.map((button) => {
+      const callback_data = `${CALLBACK_PREFIX}${token}:${choices.length}`;
+      choices.push(button.action);
+
+      return { text: button.label, callback_data };
+    }),
+  );
+
+  store.saveMenu(botId, ownerId, token, messageId, now + MENU_LIFETIME_MS, choices);
+
   actions.push({
-    kind: messageId ? "admin_edit" : "admin_send",
+    kind: messageId ? RESPONSE.ADMIN_EDIT : RESPONSE.ADMIN_SEND,
     ownerId,
     ...(messageId ? { messageId } : {}),
     ...(choices.length ? { token } : {}),
-    text: view.text,
-    keyboard: {
-      inline_keyboard: view.buttons.map((row) =>
-        row.map((button) => ({
-          text: button.label,
-          callback_data: `ig:${token}:${buttonIndex++}`,
-        })),
-      ),
-    },
+    text: menu.text,
+    keyboard: { inline_keyboard: keyboard },
   });
 }
 
-export function routeAdmin(
-  store: AdminStore,
-  event: AdminEvent,
-  botId: string,
-  now: number,
-  actions: InlineAction[],
-  policy: AdminPolicy,
-) {
-  if (event.kind === "ordinary_callback") {
-    const match = /^ig:([a-f0-9]{32}):(\d{1,3})$/.exec(event.data);
-    const stored =
-      event.authorized && event.ownerId === event.chatId && match
-        ? store.menuChoices(botId, event.ownerId, match[1] ?? "", event.messageId, now)
-        : undefined;
-    const choices = stored ? choicesSchema.parse(JSON.parse(stored)) : [];
-    const action = match ? choices[Number(match[2])] : undefined;
-    actions.push({
-      kind: "callback",
-      callbackId: event.callbackId,
-      valid: !!action,
-    });
+type MenuCallback = Extract<AdminEvent, { kind: typeof EVENT.ORDINARY_CALLBACK }>;
+
+function callbackAction(context: MenuContext, event: MenuCallback) {
+  if (!event.authorized || event.ownerId !== event.chatId) {
+    return;
+  }
+
+  const match = CALLBACK_PATTERN.exec(event.data);
+  if (!match?.[1]) {
+    return;
+  }
+
+  const { store, botId, ownerId, now } = context;
+  const stored = store.menuChoices(botId, ownerId, match[1], event.messageId, now);
+  if (!stored) {
+    return;
+  }
+
+  const choices = choicesSchema.parse(JSON.parse(stored));
+
+  return choices[Number(match[2])];
+}
+
+export function routeAdmin(store: AdminStore, event: AdminEvent, botId: string, now: number, actions: InlineAction[], policy: AdminPolicy) {
+  const { ownerId } = event;
+  const context = { store, botId, ownerId, now, policy };
+
+  if (event.kind === EVENT.ORDINARY_CALLBACK) {
+    const action = callbackAction(context, event);
+
+    actions.push({ kind: RESPONSE.CALLBACK, callbackId: event.callbackId, valid: !!action });
+
     if (action) {
-      respondMenu(
-        store,
-        botId,
-        event.ownerId,
-        buildMenu(store, botId, event.ownerId, action, now, policy),
-        now,
-        actions,
-        event.messageId,
-      );
+      const menu = buildMenu(context, action);
+      respondMenu(context, menu, actions, event.messageId);
     }
     return;
   }
-  const identity: ConversationIdentity = {
-    bot_id: botId,
-    mode: "ordinary",
-    connection_id: "",
-    scope_id: event.ownerId,
-  };
-  if (event.kind === "audio") {
-    const conversation = store.getConversation(identity);
-    if (conversation && store.transcription(conversation, event.ownerId, event.audio, now, false)) {
-      respondMenu(
-        store,
-        botId,
-        event.ownerId,
-        {
-          text: "Аудио принято в очередь. STT ещё не подключён.",
-          buttons: [],
-        },
-        now,
-        actions,
-      );
+
+  if (event.kind === EVENT.AUDIO) {
+    const conversation = store.getConversation({ bot_id: botId, mode: CONVERSATION_MODE.ORDINARY, connection_id: "", scope_id: ownerId });
+
+    if (conversation && store.transcription(conversation, ownerId, event.audio, now, false)) {
+      const menu = { text: MESSAGE.AUDIO_QUEUED, buttons: [] };
+      respondMenu(context, menu, actions);
     }
     return;
   }
@@ -447,40 +336,39 @@ export function routeAdmin(
   if (event.command === "other") {
     return;
   }
-  const conversation = store.ordinary(botId, event.ownerId, now);
+
+  const conversation = store.ordinary(botId, ownerId, now);
   if (!store.registerCommand(conversation.id, event.messageId)) {
     return;
   }
 
-  let view: MenuView;
-  if (event.command === "cancel") {
-    store.cancelPending(conversation.id, event.ownerId);
-    view = { text: "Ожидание и подтверждение отменены.", buttons: [] };
-  } else if (event.command === "transcribe" && event.audio) {
-    const queued = store.transcription(conversation, event.ownerId, event.audio, now, true);
-    view = {
-      text: queued
-        ? "Аудио принято в очередь. STT ещё не подключён."
-        : "Аудио уже обработано или очищено.",
-      buttons: [],
-    };
-  } else if (event.command === "unknown") {
-    view = {
-      text: "Неизвестная команда. Используйте /start или /settings.",
-      buttons: [],
-    };
-  } else {
-    let action: MenuAction;
-    if (event.command === "clear") {
-      action = { kind: "confirm", scope: "ordinary" };
-    } else if (event.command === "transcribe") {
-      action = { kind: "transcribe" };
-    } else {
-      action = { kind: "view", page: event.command === "start" ? "start" : "settings" };
-    }
+  let menu: MenuView;
 
-    view = buildMenu(store, botId, event.ownerId, action, now, policy);
+  switch (event.command) {
+    case COMMAND.CANCEL:
+      store.cancelPending(conversation.id, ownerId);
+      menu = { text: MESSAGE.CANCELLED, buttons: [] };
+      break;
+    case COMMAND.TRANSCRIBE:
+      if (event.audio) {
+        const queued = store.transcription(conversation, ownerId, event.audio, now, true);
+        menu = { text: queued ? MESSAGE.AUDIO_QUEUED : MESSAGE.AUDIO_HANDLED, buttons: [] };
+      } else {
+        store.pending(conversation, ownerId, now);
+        menu = { text: MESSAGE.REQUEST_AUDIO, buttons: [BACK] };
+      }
+      break;
+    case COMMAND.CLEAR:
+      menu = buildMenu(context, { kind: MENU_ACTION.CONFIRM, scope: CLEAR_SCOPE.ORDINARY });
+      break;
+    case "unknown":
+      menu = { text: MESSAGE.UNKNOWN_COMMAND, buttons: [] };
+      break;
+    default: {
+      const page = event.command === COMMAND.START ? PAGE.START : PAGE.SETTINGS;
+      menu = renderPage(context, { kind: MENU_ACTION.VIEW, page });
+    }
   }
 
-  respondMenu(store, botId, event.ownerId, view, now, actions);
+  respondMenu(context, menu, actions);
 }

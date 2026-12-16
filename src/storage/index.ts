@@ -1,41 +1,46 @@
 import { closeSync, mkdirSync, openSync, rmSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { backup, Database } from "node:sqlite";
+import { COMMAND_STATUS, CONVERSATION_MODE, MAX_INTERACTIONS, POLLING_RECOVERY_MS, UPDATE_DISPOSITION } from "../constants.ts";
 import type { StoredAction, StoredEvent } from "../interactions.ts";
-import { type AdminPolicy, defaultPolicy } from "../preferences.ts";
+import { type AdminPolicy, DEFAULT_POLICY } from "../preferences.ts";
 import { conversationStore } from "./conversations.ts";
 import { cursorStore } from "./cursor.ts";
 import { get, run } from "./database.ts";
 import { eventStore } from "./events.ts";
 import { jobStore } from "./jobs.ts";
 import { atomic, migrate } from "./migrations.ts";
-import {
-  type ConversationIdentity,
-  type Job,
-  type MessageInput,
-  type UpdateInput,
-  updateInput,
-} from "./models.ts";
+import { type ConversationIdentity, type Job, type MessageInput, type UpdateInput, updateInput } from "./models.ts";
 import { reactionStore } from "./reactions.ts";
 import { type AdminStore, settingsStore } from "./settings.ts";
 
-export type AdminHandler<Action> = (
-  store: AdminStore,
-  botId: string,
-  now: number,
-  actions: (StoredAction | Action)[],
-  policy: AdminPolicy,
-) => undefined;
+export type AdminHandler<Action> = (store: AdminStore, botId: string, now: number, actions: (StoredAction | Action)[], policy: AdminPolicy) => undefined;
 
-export type {
-  Conversation,
-  ConversationIdentity,
-  Job,
-  MessageInput,
-  Outbox,
-  Settings,
-  UpdateInput,
-} from "./models.ts";
+export type { Conversation, ConversationIdentity, Job, MessageInput, Outbox, Settings, UpdateInput } from "./models.ts";
+
+type BatchItem<Action> = {
+  update: UpdateInput;
+  jobs: readonly Job[];
+  messages?: readonly MessageInput[];
+  effect?: StoredEvent;
+  administer?: AdminHandler<Action>;
+  incoming?: { identity: ConversationIdentity; messageId: string; content: string };
+};
+
+type CommitOptions<Action> = {
+  epoch: number;
+  recover: boolean;
+  actions?: (StoredAction | Action)[];
+  policy?: AdminPolicy;
+};
+
+const EXPIRE_PENDING = `
+  UPDATE pending_commands
+  SET status = ?
+  WHERE status = ? AND expires_at <= ?
+`;
+
+const BUSY_TIMEOUT_MS = 2_000;
 
 function reserveFile(path: string) {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -125,8 +130,8 @@ export class Storage {
     this.claimOrdinaryReaction = this.#reactions.claimOrdinaryReaction;
   }
 
-  static open(path: string, maxInteractions = 10): Storage {
-    if (!Number.isSafeInteger(maxInteractions) || maxInteractions < 1 || maxInteractions > 10) {
+  static open(path: string, maxInteractions = MAX_INTERACTIONS): Storage {
+    if (!Number.isSafeInteger(maxInteractions) || maxInteractions < 1 || maxInteractions > MAX_INTERACTIONS) {
       throw new Error("Invalid interaction limit");
     }
 
@@ -145,19 +150,16 @@ export class Storage {
       defensive: true,
       allowExtension: false,
       enableForeignKeyConstraints: true,
-      timeout: 2000,
+      timeout: BUSY_TIMEOUT_MS,
     });
     try {
-      const mode = get(
-        database,
-        path === ":memory:" ? "PRAGMA journal_mode" : "PRAGMA journal_mode=WAL",
-      )?.journal_mode;
+      const mode = get(database, path === ":memory:" ? "PRAGMA journal_mode" : "PRAGMA journal_mode=WAL")?.journal_mode;
       database.exec("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON");
       if (
         mode !== (path === ":memory:" ? "memory" : "wal") ||
         get(database, "PRAGMA synchronous")?.synchronous !== 2 ||
         get(database, "PRAGMA foreign_keys")?.foreign_keys !== 1 ||
-        get(database, "PRAGMA busy_timeout")?.timeout !== 2000
+        get(database, "PRAGMA busy_timeout")?.timeout !== BUSY_TIMEOUT_MS
       ) {
         throw new Error("SQLite configuration failed");
       }
@@ -222,58 +224,26 @@ export class Storage {
     }
   }
 
-  commitUpdates<Action = never>(
-    botId: string,
-    expected: string | undefined,
-    batch: readonly {
-      update: UpdateInput;
-      jobs: readonly Job[];
-      messages?: readonly MessageInput[];
-      effect?: StoredEvent;
-      administer?: AdminHandler<Action>;
-      incoming?: {
-        identity: ConversationIdentity;
-        messageId: string;
-        content: string;
-      };
-    }[],
-    now = Date.now(),
-    options?: {
-      epoch: number;
-      recover: boolean;
-      actions?: (StoredAction | Action)[];
-      policy?: AdminPolicy;
-    },
-  ) {
+  commitUpdates<Action = never>(botId: string, expected: string | undefined, batch: readonly BatchItem<Action>[], now = Date.now(), options?: CommitOptions<Action>) {
     const actions: (StoredAction | Action)[] = [];
     const cursor = atomic(this.#database, () => {
       const previous = this.getCursor(botId);
       const currentEpoch = previous?.epoch ?? 0;
-      if (
-        previous?.last_committed_offset !== expected ||
-        (options && options.epoch !== currentEpoch)
-      ) {
+      if (previous?.last_committed_offset !== expected || (options && options.epoch !== currentEpoch)) {
         throw new Error("Stale polling cursor");
       }
 
       const recovery = options?.recover ?? false;
-      if (
-        recovery &&
-        (!previous || batch.length === 0 || now - previous.updated_at < 5 * 86400000)
-      ) {
+      if (recovery && (!previous || batch.length === 0 || now - previous.updated_at < POLLING_RECOVERY_MS)) {
         throw new Error("Invalid polling recovery");
       }
 
       const epoch = currentEpoch + Number(recovery);
       const advance: string[] = [];
       let last: bigint | undefined;
-      run(this.#database, "DELETE FROM inline_queries WHERE expires_at<=?", now);
-      run(this.#database, "DELETE FROM admin_menus WHERE expires_at<=?", now);
-      run(
-        this.#database,
-        "UPDATE pending_commands SET status='expired' WHERE status='pending' AND expires_at<=?",
-        now,
-      );
+      run(this.#database, "DELETE FROM inline_queries WHERE expires_at <= ?", now);
+      run(this.#database, "DELETE FROM admin_menus WHERE expires_at <= ?", now);
+      run(this.#database, EXPIRE_PENDING, COMMAND_STATUS.EXPIRED, COMMAND_STATUS.PENDING, now);
 
       for (const { update, jobs, messages = [], incoming, effect, administer } of batch) {
         if (update.bot_id !== botId) {
@@ -302,34 +272,21 @@ export class Storage {
         if (effect) {
           this.#events.applyEvent(effect, update, now, actions);
         }
-        administer?.(this.#settings, botId, now, actions, options?.policy ?? defaultPolicy);
+        administer?.(this.#settings, botId, now, actions, options?.policy ?? DEFAULT_POLICY);
 
         if (incoming) {
-          if (
-            incoming.identity.bot_id !== botId ||
-            incoming.identity.mode !== "ordinary" ||
-            update.disposition !== "accepted" ||
-            jobs.length !== 0 ||
-            messages.length !== 0
-          ) {
+          const validSource = incoming.identity.bot_id === botId && incoming.identity.mode === CONVERSATION_MODE.ORDINARY;
+          const standalone = jobs.length === 0 && messages.length === 0;
+
+          if (!validSource || !standalone || update.disposition !== UPDATE_DISPOSITION.ACCEPTED) {
             throw new Error("Invalid ordinary incoming update");
           }
           const conversation = this.createConversation(incoming.identity, now);
-          this.#jobs.queueIncoming(
-            conversation,
-            incoming.messageId,
-            incoming.content,
-            update,
-            update.received_at,
-            now,
-          );
+          this.#jobs.queueIncoming(conversation, incoming.messageId, incoming.content, update, update.received_at, now);
         }
 
         for (const message of messages) {
-          if (
-            this.#conversations.conversation(message.conversation_id).bot_id !== botId ||
-            message.source_update_id !== update.update_id
-          ) {
+          if (this.#conversations.conversation(message.conversation_id).bot_id !== botId || message.source_update_id !== update.update_id) {
             throw new Error("Mismatched update message");
           }
           this.addMessage(message);
@@ -343,14 +300,9 @@ export class Storage {
         }
       }
 
-      return this.#cursor.advanceCursor(
-        botId,
-        expected,
-        advance,
-        advance.length === 0 && previous ? previous.updated_at : now,
-        epoch,
-        recovery,
-      );
+      const updatedAt = advance.length === 0 && previous ? previous.updated_at : now;
+
+      return this.#cursor.advanceCursor(botId, expected, advance, updatedAt, epoch, recovery);
     });
 
     // Only expose responses once SQLite has committed the entire batch.
