@@ -20,120 +20,37 @@ A personal AI assistant for Telegram. Local intelligence, persistent memory and 
 ## Features
 
 - ✈️ **Telegram** — Ordinary, Business and Inline modes.
-- 💬 **Natural conversations** — personal style, combined messages and human-like replies.
+- 💬 **Natural conversations** — personal style, message grouping and natural replies.
 - ❤️ **Smart reactions** — contextual emoji reactions with adjustable frequency.
 - 👁️ **Multimodal AI** — image understanding and voice transcription.
-- 🌐 **External tools** — web search, Wikipedia and translation.
-- 🧠 **Persistent memory** — up to 10 recent interactions per conversation.
+- 🌐 **External tools** — web search, Wikipedia and DeepL translation.
+- 🧠 **Memory** — up to 10 recent interactions per conversation.
 - 🎛️ **Personal control** — interactive settings, manual takeover and memory management.
-- 🔒 **Privacy** — local inference, isolated conversations and independent tool permissions.
+- 🔒 **Privacy** — local inference and independent tool permissions.
 
 ## Architecture
 
 A modular TypeScript monolith with dedicated local AI and speech recognition services.
 
-```mermaid
-%%{init: {"flowchart": {"nodeSpacing": 16, "rankSpacing": 24, "padding": 10, "curve": "linear"}}}%%
-flowchart LR
-    TG("Telegram") <--> GW("Gateway")
-    GW <--> APP("iigorbot")
-
-    APP <--> DB("SQLite")
-    APP <--> AI("llama.cpp · Qwen")
-    APP <--> STT("Speaches")
-    APP <--> TOOLS("External Tools")
-
-    classDef blue fill:#E0F0FC,stroke:#A3CBE8,color:#175581
-    classDef neutral fill:#EEF2F6,stroke:#CBD5E1,color:#233247
-    classDef purple fill:#EDE9FE,stroke:#C4B5FD,color:#443082
-    classDef green fill:#DCF5EE,stroke:#99D9C8,color:#14574B
-
-    class TG,GW blue
-    class APP,TOOLS neutral
-    class AI,STT purple
-    class DB green
-
-    linkStyle default stroke:#94A3B8,stroke-width:1px
-```
+![Architecture](README/architecture.svg)
 
 | Module | Responsibility |
 | --- | --- |
 | `telegram` | Updates, authorization, commands and message delivery |
-| `conversation` | Context, message grouping, conversation state and job scheduling |
+| `conversation` | Conversation state, context, message grouping and scheduling |
 | `llm` | Local inference, structured decisions and tool calls |
-| `storage` | Persistent memory, settings, jobs, outbox and migrations |
+| `storage` | SQLite, memory, settings, jobs, outbox and migrations |
 | `media` | Image processing and speech recognition |
 | `tools` | Tavily, Wikipedia and DeepL integration |
 | `config` | Typed application configuration |
 
 ## Conversation Engine
 
-```mermaid
-%%{init: {"flowchart": {"nodeSpacing": 16, "rankSpacing": 22, "padding": 10, "curve": "linear"}}}%%
-flowchart TB
-    subgraph INPUT["Input & context"]
-        direction LR
-        A("Message") --> B("Validation")
-        B --> C("Queue")
-        C --> D("Context")
-    end
-
-    subgraph OUTPUT["Decision & delivery"]
-        direction LR
-        E("Local AI") --> F("Decision")
-        F --> G("Delivery")
-        G --> H("Persistence")
-    end
-
-    INPUT --> OUTPUT
-
-    classDef blue fill:#E0F0FC,stroke:#A3CBE8,color:#175581
-    classDef neutral fill:#EEF2F6,stroke:#CBD5E1,color:#233247
-    classDef purple fill:#EDE9FE,stroke:#C4B5FD,color:#443082
-    classDef green fill:#DCF5EE,stroke:#99D9C8,color:#14574B
-
-    class A blue
-    class B,C,D,F,G neutral
-    class E purple
-    class H green
-
-    style INPUT fill:transparent,stroke:#94A3B8
-    style OUTPUT fill:transparent,stroke:#94A3B8
-
-    linkStyle default stroke:#94A3B8,stroke-width:1px
-```
+![Conversation Engine](README/conversation.svg)
 
 ### Conversation lifecycle
 
-```mermaid
-%%{init: {"flowchart": {"nodeSpacing": 16, "rankSpacing": 22, "padding": 10, "curve": "linear"}}}%%
-flowchart LR
-    I("IDLE") --> A("ACTIVE")
-    A --> W("WINDING_DOWN")
-    W --> C("CLOSED")
-
-    W -.-> A
-    C -.-> A
-
-    classDef neutral fill:#EEF2F6,stroke:#CBD5E1,color:#233247
-    classDef blue fill:#E0F0FC,stroke:#A3CBE8,color:#175581
-    classDef green fill:#DCF5EE,stroke:#99D9C8,color:#14574B
-
-    class I,W neutral
-    class A blue
-    class C green
-
-    linkStyle default stroke:#94A3B8,stroke-width:1px
-```
-
-| State | Description |
-| --- | --- |
-| `IDLE` | Waiting for a message |
-| `ACTIVE` | Active conversation |
-| `WINDING_DOWN` | Natural conversation closure |
-| `CLOSED` | Conversation completed |
-
-A meaningful new request reopens the conversation. Manual intervention cancels pending automated actions.
+![Conversation Lifecycle](README/lifecycle.svg)
 
 ### Decisions
 
@@ -144,7 +61,9 @@ A meaningful new request reopens the conversation. Manual intervention cancels p
 | `ignore` | End the exchange without a reply |
 | `handoff` | Return control to the owner |
 
-The assistant respects conversational context, avoids unnecessary replies and does not invent personal facts. Automated Business replies are explicitly identified. Ordinary and Inline modes respond to explicit requests.
+The assistant respects conversational context, avoids unnecessary replies and does not invent personal facts. Automated Business replies are explicitly identified.
+
+A meaningful new request reopens the conversation. Manual intervention cancels pending automated actions.
 
 The default reaction probability is 70% of suitable messages in supported modes.
 
@@ -204,7 +123,10 @@ iigorbot/
 │   ├── unit/
 │   └── config-fixture.ts
 ├── README/
-│   └── README-RUS.md
+│   ├── README-RUS.md
+│   ├── architecture.svg
+│   ├── conversation.svg
+│   └── lifecycle.svg
 ├── .env.example
 ├── .gitignore
 ├── .nvmrc

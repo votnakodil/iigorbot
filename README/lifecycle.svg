@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="142" viewBox="0 0 720 142">
+  <title>Conversation Lifecycle</title>
+
+  <defs>
+    <marker id="arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
+      <path d="M0 0 L6 3 L0 6 Z" fill="#94A3B8"/>
+    </marker>
+
+    <style>
+      text {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        text-anchor: middle;
+      }
+
+      .title {
+        font-size: 13px;
+        font-weight: 600;
+        fill: #263449;
+      }
+
+      .subtitle {
+        font-size: 11px;
+        fill: #526279;
+      }
+
+      .transition-label {
+        font-size: 11px;
+        fill: #64748B;
+      }
+
+      .connector {
+        fill: none;
+        stroke: #94A3B8;
+        stroke-width: 1.4;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        marker-end: url(#arrow);
+      }
+
+      .return {
+        stroke-dasharray: 4 3;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        .transition-label {
+          fill: #CBD5E1;
+        }
+      }
+    </style>
+  </defs>
+
+  <!-- Idle -->
+
+  <rect x="12" y="12" width="150" height="50" rx="11"
+        fill="#F0F3F7" stroke="#CDD6E1"/>
+
+  <text x="87" y="33" class="title">IDLE</text>
+  <text x="87" y="49" class="subtitle">Waiting</text>
+
+  <!-- Active -->
+
+  <rect x="194" y="12" width="150" height="50" rx="11"
+        fill="#E5F0FF" stroke="#B5D3F5"/>
+
+  <text x="269" y="33" class="title">ACTIVE</text>
+  <text x="269" y="49" class="subtitle">Conversation</text>
+
+  <!-- Winding down -->
+
+  <rect x="376" y="12" width="150" height="50" rx="11"
+        fill="#F0F3F7" stroke="#CDD6E1"/>
+
+  <text x="451" y="33" class="title">WINDING_DOWN</text>
+  <text x="451" y="49" class="subtitle">Closing the topic</text>
+
+  <!-- Closed -->
+
+  <rect x="558" y="12" width="150" height="50" rx="11"
+        fill="#E4F5EC" stroke="#A8D9BF"/>
+
+  <text x="633" y="33" class="title">CLOSED</text>
+  <text x="633" y="49" class="subtitle">Completed</text>
+
+  <!-- Forward transitions -->
+
+  <path d="M162 37 H192" class="connector"/>
+  <path d="M344 37 H374" class="connector"/>
+  <path d="M526 37 H556" class="connector"/>
+
+  <!-- Topic continues -->
+
+  <path d="M451 62 V83 Q451 88 446 88 H285 Q280 88 280 83 V64"
+        class="connector return"/>
+
+  <text x="366" y="80" class="transition-label">Topic continues</text>
+
+  <!-- New request -->
+
+  <path d="M633 62 V115 Q633 120 628 120 H259 Q254 120 254 115 V64"
+        class="connector return"/>
+
+  <text x="445" y="112" class="transition-label">New request</text>
+</svg>
