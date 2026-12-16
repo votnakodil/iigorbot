@@ -8,7 +8,7 @@ import { audioSchema } from "../interactions.ts";
 import type { AdminPolicy } from "../preferences.ts";
 import type { Conversations } from "./conversations.ts";
 import { all, get, run } from "./database.ts";
-import type { Jobs } from "./jobs.ts";
+import { DELIVERY_COMPLETE, type Jobs } from "./jobs.ts";
 import { atomic } from "./migrations.ts";
 import { type Conversation, conversationIdentity, type Job, jobRow, type Outbox, outboxRow } from "./models.ts";
 import type { reactionStore } from "./reactions.ts";
@@ -19,6 +19,9 @@ export type QueueOptions = { botId: string; ownerId: string; policy: AdminPolicy
 const inputMessage = zod.object({ messageId: zod.string().min(1), text: zod.string(), date: zod.int() });
 const inline = zod.object({ inline_message_id: zod.string().min(1), result_id: zod.string().min(1) });
 const LEASE_MS = 5 * MINUTE_MS;
+const MIN_DELIVERY_DELAY_MS = 300;
+const MAX_DELIVERY_DELAY_MS = 2000;
+const DELIVERY_DELAY_PER_CHARACTER_MS = 12;
 
 // A disabled processor must not hold up other work. Running and sending leases are never reclaimed here.
 const NEXT_JOB = `
@@ -69,7 +72,9 @@ const START = `
   WHERE ${GROUP} AND status = 'queued'
 `;
 const FINISH = `
-  UPDATE jobs NOT INDEXED SET status = ?, error_code = ?, updated_at = ?, lease_until = NULL
+  UPDATE jobs NOT INDEXED
+  SET status = CASE WHEN ${DELIVERY_COMPLETE} THEN 'sent' ELSE ? END,
+      error_code = ?, updated_at = ?, lease_until = NULL
   WHERE ${GROUP} AND status IN ('queued','running','ready','sending')
 `;
 const READY = `
@@ -86,7 +91,9 @@ const CLAIMED_TARGET = `
   WHERE r.job_id=? AND COALESCE(j.leader_id,j.id)=?
 `;
 const MARK_SENT = `
-  UPDATE outbox SET state = 'sent', sent_at = ?, telegram_message_id = ?, content = COALESCE(?,content)
+  UPDATE outbox
+  SET state = 'sent', sent_at = ?, telegram_message_id = ?,
+      content = CASE WHEN content = '' THEN '' ELSE COALESCE(?, content) END
   WHERE id = ? AND state = 'sending'
 `;
 
@@ -135,9 +142,10 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
     return preferences.reactionProbability ?? policy.reactionProbability;
   }
 
-  function finish(id: string, status: "sent" | "dead" | "cancelled" | "uncertain", now: number, error: string | null = null) {
-    run(database, FINISH, status, error, now, id, id);
+  // Confirmed delivery wins. The fallback explains why any required parts are missing.
+  function finish(id: string, now: number, fallback: "dead" | "cancelled" | "uncertain" = JOB_STATUS.CANCELLED, error: string | null = null) {
     run(database, "UPDATE outbox SET state='cancelled' WHERE job_id=? AND state='pending'", id);
+    run(database, FINISH, fallback, error, now, id, id);
   }
 
   function ready(id: string, outcome: (typeof RESULT)[keyof typeof RESULT], now: number, delay = 0) {
@@ -157,7 +165,7 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
 
       const chat = conversations.conversation(job.conversation_id);
       if (!authorized(chat, now)) {
-        finish(job.id, JOB_STATUS.CANCELLED, now);
+        finish(job.id, now);
         return { skip: true };
       }
 
@@ -170,7 +178,7 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
         }
       }
       if (!task) {
-        finish(job.id, JOB_STATUS.DEAD, now, JOB_ERROR.INVALID);
+        finish(job.id, now, JOB_STATUS.DEAD, JOB_ERROR.INVALID);
         return { skip: true };
       }
       run(database, START, now + LEASE_MS, now, job.id, job.id);
@@ -187,11 +195,11 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
 
       const chat = conversations.conversation(job.conversation_id);
       if (cancelled || chat.generation !== job.generation || !authorized(chat, now)) {
-        finish(job.id, JOB_STATUS.CANCELLED, now);
+        finish(job.id, now);
         return;
       }
       if (!result) {
-        finish(job.id, JOB_STATUS.DEAD, now, JOB_ERROR.PROCESSOR);
+        finish(job.id, now, JOB_STATUS.DEAD, JOB_ERROR.PROCESSOR);
         return;
       }
 
@@ -222,6 +230,7 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
           sent_at: null,
         });
       }
+      // ready + none/handoff is terminal. Only ready + reply may enter the dispatcher.
       const outcome = !part && result.kind === RESULT.REPLY ? RESULT.NONE : result.kind;
       ready(job.id, outcome, now);
     });
@@ -267,17 +276,17 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
       const chat = conversations.conversation(job.conversation_id);
       const part = nextPart(job.id);
       if (!part || part.state !== OUTBOX_STATE.PENDING) {
-        finish(job.id, JOB_STATUS.UNCERTAIN, now, JOB_ERROR.UNKNOWN);
+        finish(job.id, now, JOB_STATUS.UNCERTAIN, JOB_ERROR.UNKNOWN);
         return { skip: true };
       }
       if (!authorized(chat, now)) {
-        finish(job.id, JOB_STATUS.CANCELLED, now);
+        finish(job.id, now);
         return { skip: true };
       }
       if (!validDestination(job, chat, part)) {
         run(database, "UPDATE outbox SET state='cancelled' WHERE id=?", part.id);
-        if (!nextPart(job.id)) {
-          finish(job.id, JOB_STATUS.CANCELLED, now);
+        if (!part.destination.reactionTo || !nextPart(job.id)) {
+          finish(job.id, now);
         }
         return { skip: true };
       }
@@ -319,10 +328,11 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
 
         const next = nextPart(id);
         if (!current || !next) {
-          finish(id, JOB_STATUS.SENT, now);
+          finish(id, now);
           return;
         }
-        const delay = next.destination.reactionTo ? 0 : Math.min(2000, 300 + next.content.length * 12);
+        const textDelay = MIN_DELIVERY_DELAY_MS + next.content.length * DELIVERY_DELAY_PER_CHARACTER_MS;
+        const delay = next.destination.reactionTo ? 0 : Math.min(MAX_DELIVERY_DELAY_MS, textDelay);
         ready(id, RESULT.REPLY, now, delay);
         return;
       }
@@ -336,11 +346,13 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
       const uncertain = result.state === "uncertain";
       run(database, "UPDATE outbox SET state=? WHERE id=?", uncertain ? OUTBOX_STATE.UNCERTAIN : OUTBOX_STATE.CANCELLED, part.id);
       if (uncertain) {
-        finish(id, JOB_STATUS.UNCERTAIN, now, JOB_ERROR.UNKNOWN);
+        const error = pending.destination.reactionTo ? JOB_ERROR.REACTION_UNKNOWN : JOB_ERROR.UNKNOWN;
+        finish(id, now, JOB_STATUS.UNCERTAIN, error);
       } else if (result.state === "refused") {
-        finish(id, JOB_STATUS.DEAD, now, JOB_ERROR.REFUSED);
+        const error = pending.destination.reactionTo ? JOB_ERROR.REACTION_REFUSED : JOB_ERROR.REFUSED;
+        finish(id, now, JOB_STATUS.DEAD, error);
       } else {
-        finish(id, JOB_STATUS.CANCELLED, now);
+        finish(id, now);
       }
     });
   }

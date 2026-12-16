@@ -11,6 +11,19 @@ const TEXT_JOB = {
   [CONVERSATION_MODE.INLINE]: JOB_TYPE.INLINE,
 } as const;
 
+// Text is mandatory when present. For a reaction-only reply, every reaction counts.
+// MIN over SQLite booleans is true only when every selected row is confirmed.
+export const DELIVERY_COMPLETE = `
+  outcome = 'reply' AND (
+    SELECT COALESCE(
+      MIN(state = 'sent') FILTER (WHERE json_extract(destination, '$.reactionTo') IS NULL),
+      MIN(state = 'sent')
+    )
+    FROM outbox
+    WHERE job_id = COALESCE(jobs.leader_id, jobs.id)
+  )
+`;
+
 const INSERT_JOB = `
   INSERT INTO jobs (id, conversation_id, generation, type, payload, status,
     attempt, not_before, lease_until, idempotency_key, error_code, created_at, updated_at, leader_id)

@@ -1,5 +1,5 @@
 import { z as zod } from "zod";
-import { CONVERSATION_MODE, CONVERSATION_STATE, JOB_STATUS, MESSAGE_ROLE, OUTBOX_STATE, TOOL } from "../constants.ts";
+import { CONVERSATION_MODE, CONVERSATION_STATE, JOB_STATUS, MESSAGE_ROLE, OUTBOX_STATE, RESULT, TOOL } from "../constants.ts";
 
 const id = zod.string().min(1);
 const uint = zod.int().nonnegative();
@@ -74,7 +74,13 @@ export const jobInput = zod.object({
   updated_at: uint,
 });
 export type Job = zod.infer<typeof jobInput>;
-export const jobRow = jobInput.extend({ payload: jsonText });
+export const jobRow = jobInput.extend({
+  payload: jsonText,
+  outcome: zod
+    .enum(RESULT)
+    .nullable()
+    .transform((value) => value ?? undefined),
+});
 
 export const outboxInput = zod.object({
   id,

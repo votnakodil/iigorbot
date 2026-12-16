@@ -26,6 +26,7 @@ const FIND_REACTION_SOURCE = `
   LEFT JOIN chat_settings settings ON settings.conversation_id = c.id
   WHERE c.bot_id = ? AND c.mode = ? AND c.connection_id = '' AND c.scope_id = ?
     AND c.generation = ? AND j.type = ? AND j.status IN (?, ?, ?)
+    AND (j.outcome IS NULL OR j.outcome = 'reply')
 `;
 
 function eligibleSource(database: Database, identity: ConversationIdentity, messageId: string, generation: number) {

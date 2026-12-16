@@ -59,4 +59,11 @@ export const MAX_GROUP_SIZE = 32;
 export const MAX_REPLY_PARTS = 5;
 export const MERGE_DEFAULTS = { mergeWindowMs: SECOND_MS, mergeMaxWaitMs: 5 * SECOND_MS };
 export const RESULT = { REPLY: "reply", NONE: "none", HANDOFF: "handoff" } as const;
-export const JOB_ERROR = { INVALID: "invalid_input", PROCESSOR: "processor_failed", REFUSED: "refused", UNKNOWN: "unknown_delivery" } as const;
+export const JOB_ERROR = {
+  INVALID: "invalid_input",
+  PROCESSOR: "processor_failed",
+  REFUSED: "refused",
+  UNKNOWN: "unknown_delivery",
+  REACTION_REFUSED: "reaction_refused",
+  REACTION_UNKNOWN: "reaction_uncertain",
+} as const;

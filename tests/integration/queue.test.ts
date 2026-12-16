@@ -669,6 +669,8 @@ test("clearing memory during the API request cannot restore private content", ()
   queue.delivered(part, { state: "confirmed", messageId: "50", text: "late" }, base + 1000);
   expect(storage.history(chat())).toEqual([]);
   expect(storage.getOutbox(task.id).map((row) => row.content)).toEqual(["", ""]);
+  expect(storage.getOutbox(task.id)[0]).toMatchObject({ state: "sent", telegram_message_id: "50", sent_at: base + 1000 });
+  expect(storage.getJob(task.id)?.status).toBe("cancelled");
 });
 
 test("corrupt queued payload does not loop or block the next turn", async () => {
@@ -697,4 +699,211 @@ test("worker storage errors abort polling and report only a safe code", async ()
   await vi.advanceTimersByTimeAsync(1010);
   expect(await running).toBe(1);
   expect(error.mock.calls).toEqual([["Telegram gateway: queue storage failure"]]);
+});
+
+const DELIVERY_TIME = base + 1000;
+const CONFIRMED = { state: "confirmed", messageId: "91", text: "delivered" } as const;
+
+function take(at = DELIVERY_TIME) {
+  const part = storage.queue(options).takePart(at, []).part;
+  if (!part) {
+    throw new Error("Expected pending delivery");
+  }
+  return part;
+}
+
+function prepareReactions(texts: string[], targets = ["1"]) {
+  const task = reserve();
+  const reactions = targets.map((messageId) => ({ messageId, emoji: "👍" }));
+  const reply = validateResult(task, { kind: "reply", texts, reactions });
+
+  storage.queue(options).complete(task, reply, DELIVERY_TIME);
+  return task;
+}
+
+test.each(["global", "user", "zero", "generation", "clear", "source"])("keeps two delivered texts when a reaction is cancelled by %s", (reason) => {
+  commit([message(1), message(2)]);
+  const task = prepareReactions(["first", "second"], ["2"]);
+  const queue = storage.queue(options);
+  queue.delivered(take(), CONFIRMED, DELIVERY_TIME);
+  queue.delivered(take(DELIVERY_TIME + 500), { ...CONFIRMED, messageId: "92", text: "actual" }, DELIVERY_TIME + 500);
+
+  using database = new Database(path);
+  if (reason === "user" || reason === "zero") {
+    const save = "INSERT INTO bot_preferences(bot_id,owner_id,business_all,reactions_enabled,reaction_probability) VALUES ('42','100',0,?,?)";
+    database.prepare(save).run(Number(reason !== "user"), Number(reason !== "zero"));
+  }
+  if (reason === "generation") {
+    storage.incrementGeneration(chat());
+  }
+  if (reason === "clear") {
+    storage.clearHistory(chat());
+  }
+  if (reason === "source") {
+    database.prepare("DELETE FROM messages WHERE conversation_id=? AND source_message_id='2'").run(chat());
+  }
+
+  const updated = storage.queue({ ...options, policy: { ...policy, reactionsEnabled: reason !== "global" } });
+  expect(updated.takePart(DELIVERY_TIME + 500, []).part).toBeUndefined();
+  expect(storage.getJob(task.id)?.status).toBe("sent");
+  expect(storage.getJob(key(2))?.status).toBe("sent");
+  expect(storage.getOutbox(task.id)).toMatchObject([
+    { part: 1, state: "sent", telegram_message_id: "91", sent_at: DELIVERY_TIME, content: reason === "clear" ? "" : "delivered" },
+    { part: 2, state: "sent", telegram_message_id: "92", sent_at: DELIVERY_TIME + 500, content: reason === "clear" ? "" : "actual" },
+    { part: 3, state: "cancelled", attempts: 0 },
+  ]);
+});
+
+test.each(["refused", "uncertain", "cancelled"] as const)("text stays sent after an optional reaction is %s", async (state) => {
+  commit([message(1), message(2), message(3)]);
+  const task = prepareReactions(["text"], ["1", "2", "3"]);
+  const queue = storage.queue(options);
+  queue.delivered(take(), CONFIRMED, DELIVERY_TIME);
+  queue.delivered(take(), { state: "confirmed", messageId: null }, DELIVERY_TIME);
+
+  const part = take();
+  const setMessageReaction = vi.fn(async () => {
+    if (state === "uncertain") {
+      throw new Error("network");
+    }
+    return false;
+  });
+  const result = await dispatch(part, { ...idle, setMessageReaction }, state === "cancelled" ? AbortSignal.abort() : signal);
+  expect(result.state).toBe(state);
+  queue.delivered(part, result, DELIVERY_TIME);
+  restart();
+
+  const errors = { refused: "reaction_refused", uncertain: "reaction_uncertain", cancelled: null };
+  expect(storage.getJob(task.id)).toMatchObject({ status: "sent", error_code: errors[state] });
+  expect(storage.getOutbox(task.id).map((row) => row.state)).toEqual(["sent", "sent", state === "uncertain" ? "uncertain" : "cancelled", "cancelled"]);
+  expect(storage.queue(options).takePart(base + DAY_MS, []).part).toBeUndefined();
+  expect(storage.claimOrdinaryReaction(ordinary, "2", 0)).toBe(false);
+  incoming(4, 2000);
+  expect(reserve(3000).id).toBe(key(4));
+});
+
+test.each([1, 3])("manual reply in flight preserves the confirmed part of %i without reviving history", async (count) => {
+  const identity = business();
+  const task = reserve();
+  const texts = Array.from({ length: count }, (_, index) => String(index));
+  const queue = prepare(task, texts);
+  const first = take();
+  const response = Promise.withResolvers<unknown>();
+  const sendMessage = vi.fn(() => response.promise);
+  const sending = dispatch(first, { ...idle, sendMessage }, signal);
+  commit([businessMessage(200, "biz", owner)]);
+  response.resolve({ chat: { id: 200 }, business_connection_id: "biz", message_id: 91, text: "delivered" });
+  queue.delivered(first, await sending, DELIVERY_TIME + 5);
+  restart();
+
+  expect(storage.getJob(task.id)?.status).toBe(count === 1 ? "sent" : "cancelled");
+  const rows = storage.getOutbox(task.id);
+  expect(rows[0]).toMatchObject({ state: "sent", sent_at: DELIVERY_TIME + 5, telegram_message_id: "91", content: "delivered" });
+  expect(rows.slice(1).map((row) => row.state)).toEqual(Array(count - 1).fill("cancelled"));
+  expect(storage.history(chat(identity)).map((row) => row.role)).toEqual(["user"]);
+  expect(storage.queue(options).takePart(base + DAY_MS, []).part).toBeUndefined();
+  expect(sendMessage).toHaveBeenCalledOnce();
+});
+
+test.each(["refused", "uncertain", "cancelled"] as const)("preserves the full first receipt after %s on the second text", (state) => {
+  incoming(1);
+  const task = reserve();
+  const queue = prepare(task, ["one", "two", "three"]);
+  queue.delivered(take(), CONFIRMED, DELIVERY_TIME);
+  const first = storage.getOutbox(task.id)[0];
+  queue.delivered(take(DELIVERY_TIME + 500), { state }, DELIVERY_TIME + 510);
+  restart();
+
+  const statuses = { refused: "dead", uncertain: "uncertain", cancelled: "cancelled" };
+  expect(storage.getJob(task.id)?.status).toBe(statuses[state]);
+  expect(storage.getOutbox(task.id)[0]).toEqual(first);
+  expect(storage.history(chat()).at(-1)).toMatchObject({ content: "delivered", turn_id: task.id });
+  expect(storage.queue(options).takePart(base + DAY_MS, []).part).toBeUndefined();
+});
+
+test.each(["confirmed", "refused", "uncertain", "cancelled"] as const)("reaction only uses its own delivery result %s", (state) => {
+  incoming(1);
+  const task = prepareReactions([]);
+  const result = state === "confirmed" ? { state, messageId: null } : { state };
+  storage.queue(options).delivered(take(), result, DELIVERY_TIME);
+  const statuses = { confirmed: "sent", refused: "dead", uncertain: "uncertain", cancelled: "cancelled" };
+  expect(storage.getJob(task.id)?.status).toBe(statuses[state]);
+  expect(storage.history(chat())).toHaveLength(1);
+  expect(storage.queue(options).takePart(base + DAY_MS, []).part).toBeUndefined();
+});
+
+test.each(["none", "handoff", "probability"])("terminal processing result %s never schedules delivery or a direct reaction", (kind) => {
+  incoming(1);
+  const task = reserve();
+  const queue = storage.queue({ ...options, policy: { ...policy, reactionProbability: 0 } });
+  const result = kind === "probability" ? { kind: "reply", reactions: [{ messageId: "1", emoji: "🔥" }] } : { kind };
+  queue.complete(task, validateResult(task, result), DELIVERY_TIME);
+  restart();
+  const outcome = kind === "handoff" ? "handoff" : "none";
+  expect(storage.getJob(task.id)).toMatchObject({ status: "ready", outcome, error_code: null });
+  expect(storage.getOutbox(task.id)).toEqual([]);
+  expect(storage.reactionDecision(ordinary, "1", 0, 1)).toBe(false);
+  const restored = storage.queue(options);
+  expect(restored.takePart(DELIVERY_TIME, []).part).toBeUndefined();
+  incoming(2, 2000);
+  expect(reserve(3000).id).toBe(key(2));
+});
+
+test("cancellation before the first send suppresses all text and reactions", () => {
+  incoming(1);
+  const task = prepareReactions(["a", "b"]);
+  storage.incrementGeneration(chat());
+  expect(storage.getJob(task.id)?.status).toBe("cancelled");
+  expect(storage.getOutbox(task.id).map((row) => row.state)).toEqual(["cancelled", "cancelled", "cancelled"]);
+  expect(storage.queue(options).takePart(base + DAY_MS, []).part).toBeUndefined();
+});
+
+test("uses exact delays for one character and the upper bound, then sends reactions immediately", () => {
+  incoming(1);
+  const task = prepareReactions(["first", "b", "x".repeat(150)]);
+  const queue = storage.queue(options);
+  queue.delivered(take(), CONFIRMED, DELIVERY_TIME);
+  const secondAt = DELIVERY_TIME + 312;
+  expect(queue.takePart(secondAt - 1, [])).toEqual({ at: secondAt });
+  queue.delivered(take(secondAt), { ...CONFIRMED, messageId: "92", text: "b" }, secondAt);
+  const thirdAt = secondAt + 2000;
+  expect(queue.takePart(thirdAt - 1, [])).toEqual({ at: thirdAt });
+  queue.delivered(take(thirdAt), { ...CONFIRMED, messageId: "93", text: "third" }, thirdAt);
+  queue.delivered(take(thirdAt), { state: "confirmed", messageId: null }, thirdAt);
+  expect(storage.getOutbox(task.id).map((row) => row.sent_at)).toEqual([DELIVERY_TIME, secondAt, thirdAt, thirdAt]);
+  expect(storage.getJob(task.id)?.status).toBe("sent");
+});
+
+test.each(["confirmed", "uncertain"] as const)("clearing an in-flight optional reaction keeps the text receipt when the reaction is %s", (state) => {
+  incoming(1);
+  const task = prepareReactions(["private"]);
+  const queue = storage.queue(options);
+  queue.delivered(take(), CONFIRMED, DELIVERY_TIME);
+  const reaction = take();
+  storage.clearHistory(chat());
+  const result = state === "confirmed" ? { state, messageId: null } : { state };
+  queue.delivered(reaction, result, DELIVERY_TIME + 1);
+  restart();
+
+  expect(storage.getJob(task.id)).toMatchObject({ status: "sent", outcome: "reply", payload: {} });
+  expect(storage.history(chat())).toEqual([]);
+  expect(storage.getOutbox(task.id)).toMatchObject([
+    { state: "sent", content: "", telegram_message_id: "91", sent_at: DELIVERY_TIME },
+    { state: state === "confirmed" ? "sent" : "uncertain", content: "", attempts: 1 },
+  ]);
+  expect(storage.queue(options).takePart(base + DAY_MS, []).part).toBeUndefined();
+});
+
+test("invalid text destination stops subsequent parts without declaring success", () => {
+  incoming(1);
+  const task = reserve();
+  const queue = prepare(task, ["one", "two", "three"]);
+  queue.delivered(take(), CONFIRMED, DELIVERY_TIME);
+  using database = new Database(path);
+  const redirect = "UPDATE outbox SET destination=json_set(destination,'$.scope_id','999') WHERE job_id=? AND part=2";
+  database.prepare(redirect).run(task.id);
+  expect(queue.takePart(DELIVERY_TIME + 500, []).part).toBeUndefined();
+  expect(queue.takePart(DELIVERY_TIME + 501, []).part).toBeUndefined();
+  expect(storage.getJob(task.id)?.status).toBe("cancelled");
+  expect(storage.getOutbox(task.id).map((row) => row.state)).toEqual(["sent", "cancelled", "cancelled"]);
 });

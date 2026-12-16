@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Database } from "node:sqlite";
 import { CONVERSATION_MODE, MAX_INTERACTIONS } from "../constants.ts";
 import { all, get, run } from "./database.ts";
+import { DELIVERY_COMPLETE } from "./jobs.ts";
 import { atomic } from "./migrations.ts";
 import { type Conversation, type ConversationIdentity, conversationIdentity, conversationRow, type MessageInput, messageInput, messageRow } from "./models.ts";
 
@@ -44,7 +45,8 @@ const CANCEL_PENDING_OUTPUT = `
 
 const CANCEL_OLD_JOBS = `
   UPDATE jobs
-  SET status = 'cancelled', lease_until = NULL, updated_at = ?
+  SET status = CASE WHEN ${DELIVERY_COMPLETE} THEN 'sent' ELSE 'cancelled' END,
+      lease_until = NULL, updated_at = ?
   WHERE conversation_id = ?
     AND generation < ?
     AND status IN ('queued', 'running', 'ready')
@@ -67,15 +69,16 @@ const REMEMBER_MESSAGES = `
     AND source_message_id IS NOT NULL
 `;
 
+// Keep in-flight reservations until their callbacks settle. Erased content stays empty.
 const SCRUB_JOBS = `
   UPDATE jobs
-  SET payload = '{}', lease_until = NULL, status = CASE WHEN status = 'sending' THEN 'uncertain' ELSE status END
+  SET payload = '{}', lease_until = NULL
   WHERE conversation_id = ?
 `;
 
 const SCRUB_OUTBOX = `
   UPDATE outbox
-  SET content = '', state = CASE WHEN state = 'sending' THEN 'uncertain' ELSE state END
+  SET content = ''
   WHERE job_id IN (SELECT id FROM jobs WHERE conversation_id = ?)
 `;
 
