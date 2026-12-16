@@ -18,18 +18,8 @@ const peer = { id: 200, is_bot: false, first_name: "Guest" };
 const now = 1_700_000_000_000;
 const ALWAYS_REACT = { reactionsEnabled: true, reactionProbability: 1 };
 
-const ordinary: ConversationIdentity = {
-  bot_id: "42",
-  mode: "ordinary",
-  connection_id: "",
-  scope_id: "100",
-};
-const business: ConversationIdentity = {
-  bot_id: "42",
-  mode: "business",
-  connection_id: "biz",
-  scope_id: "200",
-};
+const ordinary: ConversationIdentity = { bot_id: "42", mode: "ordinary", connection_id: "", scope_id: "100" };
+const business: ConversationIdentity = { bot_id: "42", mode: "business", connection_id: "biz", scope_id: "200" };
 
 let temporaryDirectory: string;
 let databasePath: string;
@@ -60,6 +50,11 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+function restart() {
+  storage.close();
+  storage = Storage.open(databasePath);
+}
+
 function commit(updates: unknown[]) {
   const actions: InlineAction[] = [];
   const batch = normalizeBatch(updates, "42", "100", time, "mock_bot");
@@ -86,16 +81,7 @@ function commit(updates: unknown[]) {
 
 function messageUpdate(text?: string, extra: Record<string, unknown> = {}, from = owner, chatType = "private") {
   const id = ++sequence;
-  return {
-    update_id: id,
-    message: {
-      message_id: id,
-      chat: { id: from.id, type: chatType },
-      from,
-      ...(text === undefined ? {} : { text }),
-      ...extra,
-    },
-  };
+  return { update_id: id, message: { message_id: id, chat: { id: from.id, type: chatType }, from, ...(text === undefined ? {} : { text }), ...extra } };
 }
 
 function runCommand(text: string) {
@@ -107,20 +93,7 @@ function runCommand(text: string) {
 }
 
 function callback(data: string, id = menuId, from = owner, chatId = 100, sender = bot, extra = {}) {
-  return {
-    update_id: ++sequence,
-    callback_query: {
-      id: String(sequence),
-      from,
-      data,
-      message: {
-        message_id: id,
-        chat: { id: chatId, type: "private" },
-        from: sender,
-        ...extra,
-      },
-    },
-  };
+  return { update_id: ++sequence, callback_query: { id: String(sequence), from, data, message: { message_id: id, chat: { id: chatId, type: "private" }, from: sender, ...extra } } };
 }
 
 function data(label: string) {
@@ -138,29 +111,11 @@ function click(label: string) {
 }
 
 function connection(enabled = true, can_reply = true) {
-  return {
-    update_id: ++sequence,
-    business_connection: {
-      id: "biz",
-      user: owner,
-      is_enabled: enabled,
-      rights: { can_reply },
-    },
-  };
+  return { update_id: ++sequence, business_connection: { id: "biz", user: owner, is_enabled: enabled, rights: { can_reply } } };
 }
 
 function incoming(text: string, id = ++sequence) {
-  return {
-    update_id: sequence,
-    business_message: {
-      message_id: id,
-      chat: { id: 200, type: "private" },
-      from: peer,
-      business_connection_id: "biz",
-      date: Math.floor(time / 1000),
-      text,
-    },
-  };
+  return { update_id: sequence, business_message: { message_id: id, chat: { id: 200, type: "private" }, from: peer, business_connection_id: "biz", date: Math.floor(time / 1000), text } };
 }
 
 function chat() {
@@ -177,25 +132,16 @@ function jobCount() {
 }
 
 test("start and settings respond once, owner commands with username, other bot and unknown commands", () => {
-  const update = messageUpdate("/start@mock_bot", {
-    entities: [{ type: "bot_command", offset: 0, length: 15 }],
-  });
+  const update = messageUpdate("/start@mock_bot", { entities: [{ type: "bot_command", offset: 0, length: 15 }] });
 
-  expect(commit([update])[0]).toMatchObject({
-    kind: "admin_send",
-    text: expect.stringContaining("Привет"),
-  });
+  expect(commit([update])[0]).toMatchObject({ kind: "admin_send", text: expect.stringContaining("Привет") });
   expect(commit([update])).toEqual([]);
   expect(storage.history(chat().id)).toEqual([]);
   expect(jobCount()).toBe(0);
 
   expect(runCommand("/settings@another_bot")).toEqual([]);
-  expect(runCommand("/unknown")[0]).toMatchObject({
-    text: expect.stringContaining("Неизвестная"),
-  });
-  expect(runCommand("/settings")[0]).toMatchObject({
-    text: expect.stringContaining("70%"),
-  });
+  expect(runCommand("/unknown")[0]).toMatchObject({ text: expect.stringContaining("Неизвестная") });
+  expect(runCommand("/settings")[0]).toMatchObject({ text: expect.stringContaining("70%") });
 
   expect(commit([messageUpdate("/clear", {}, peer), messageUpdate("/settings", {}, owner, "group")])).toEqual([]);
   expect(jobCount()).toBe(0);
@@ -235,12 +181,8 @@ test("preferences persist, global reaction disable wins and defaults restore", a
   click("25%");
   expect(menu?.text).toContain("25%");
   click("Отключить");
-  expect(storage.getPreferences("42", "100")).toMatchObject({
-    reactionsEnabled: false,
-    reactionProbability: 0.25,
-  });
-  storage.close();
-  storage = Storage.open(databasePath);
+  expect(storage.getPreferences("42", "100")).toMatchObject({ reactionsEnabled: false, reactionProbability: 0.25 });
+  restart();
 
   const newMessage = messageUpdate("Hello");
   commit([newMessage]);
@@ -255,10 +197,7 @@ test("preferences persist, global reaction disable wins and defaults restore", a
 
   click("По умолчанию");
 
-  expect(storage.getPreferences("42", "100")).toMatchObject({
-    reactionsEnabled: null,
-    reactionProbability: null,
-  });
+  expect(storage.getPreferences("42", "100")).toMatchObject({ reactionsEnabled: null, reactionProbability: null });
   policy = { ...DEFAULT_POLICY, reactionsEnabled: false };
   runCommand("/settings");
   click("❤️ Реакции");
@@ -296,8 +235,7 @@ test("business discovery does not retain denied text, menu grants and forbids pr
   commit([incoming("later denied")]);
   expect(storage.history(conversation.id)).toHaveLength(1);
 
-  storage.close();
-  storage = Storage.open(databasePath);
+  restart();
   expect(storage.getSettings(conversation.id)?.allow_auto).toBe(false);
 });
 
@@ -321,14 +259,9 @@ test("business all policy must be explicit and individual denial wins", () => {
 
 test("transcription waits, survives restart, claims one media job, cancel and expiry", () => {
   runCommand("/transcribe");
-  storage.close();
-  storage = Storage.open(databasePath);
-  const audio = messageUpdate(undefined, {
-    voice: { file_id: "synthetic-voice", duration: 12 },
-  });
-  expect(commit([audio])[0]).toMatchObject({
-    text: expect.stringContaining("STT ещё не подключён"),
-  });
+  restart();
+  const audio = messageUpdate(undefined, { voice: { file_id: "synthetic-voice", duration: 12 } });
+  expect(commit([audio])[0]).toMatchObject({ text: expect.stringContaining("STT ещё не подключён") });
   expect(commit([audio])).toEqual([]);
   const conversation = chat();
   expect(storage.getJob(JSON.stringify([conversation.id, String(audio.message.message_id), "transcribe"]))?.payload).toEqual({
@@ -347,22 +280,10 @@ test("transcription waits, survives restart, claims one media job, cancel and ex
 });
 
 test("reply transcription accepts owner media, rejects reply from other users", () => {
-  const media = {
-    message_id: 555,
-    chat: { id: 100, type: "private" },
-    from: owner,
-    audio: { file_id: "synthetic-file", file_size: 100, duration: 9 },
-  };
+  const media = { message_id: 555, chat: { id: 100, type: "private" }, from: owner, audio: { file_id: "synthetic-file", file_size: 100, duration: 9 } };
   commit([messageUpdate("/transcribe", { reply_to_message: media })]);
-  expect(storage.getJob(JSON.stringify([chat().id, "555", "transcribe"]))?.payload).toMatchObject({
-    file_id: "synthetic-file",
-    file_size: 100,
-  });
-  commit([
-    messageUpdate("/transcribe", {
-      reply_to_message: { ...media, from: peer, message_id: 556 },
-    }),
-  ]);
+  expect(storage.getJob(JSON.stringify([chat().id, "555", "transcribe"]))?.payload).toMatchObject({ file_id: "synthetic-file", file_size: 100 });
+  commit([messageUpdate("/transcribe", { reply_to_message: { ...media, from: peer, message_id: 556 } })]);
   expect(jobCount()).toBe(1);
 });
 
@@ -392,14 +313,8 @@ test("clear requires one-time confirmation, scrubs payload/outbox and preserves 
   const pressed = callback(confirm);
   commit([pressed]);
   expect(storage.history(conversation.id)).toEqual([]);
-  expect(storage.getJob(job.id)).toMatchObject({
-    payload: {},
-    status: "cancelled",
-  });
-  expect(storage.getOutbox(job.id)[0]).toMatchObject({
-    content: "",
-    state: "cancelled",
-  });
+  expect(storage.getJob(job.id)).toMatchObject({ payload: {}, status: "cancelled" });
+  expect(storage.getOutbox(job.id)[0]).toMatchObject({ content: "", state: "cancelled" });
   expect(storage.getConversation(ordinary)?.generation).toBe(1);
   expect(commit([pressed])).toEqual([]);
   expect(commit([callback(confirm)])).toMatchObject([{ kind: "callback", valid: false }]);
@@ -410,22 +325,9 @@ test("clear requires one-time confirmation, scrubs payload/outbox and preserves 
 
 test("clear all removes inline correlation even without an Inline conversation; other bot unaffected", () => {
   const other = storage.createConversation({ ...ordinary, bot_id: "43" }, time);
-  storage.addMessage({
-    conversation_id: other.id,
-    role: "user",
-    source_update_id: "1",
-    source_message_id: "1",
-    content: "other",
-    created_at: time,
-    turn_id: "t",
-  });
+  storage.addMessage({ conversation_id: other.id, role: "user", source_update_id: "1", source_message_id: "1", content: "other", created_at: time, turn_id: "t" });
   const id = ++sequence;
-  commit([
-    {
-      update_id: id,
-      inline_query: { id: "q", from: owner, query: "secret query" },
-    },
-  ]);
+  commit([{ update_id: id, inline_query: { id: "q", from: owner, query: "secret query" } }]);
   runCommand("/settings");
   click("🧠 Память");
   click("Вся память");
@@ -457,8 +359,7 @@ test("decision persisted across restart and generation invalidation", () => {
   const id = String(inputMessage.message.message_id);
   const result = storage.reactionDecision(ordinary, id, 0, 0.7);
 
-  storage.close();
-  storage = Storage.open(databasePath);
+  restart();
 
   expect(storage.reactionDecision(ordinary, id, 0, result ? 0.01 : 1)).toBe(result);
 
@@ -509,31 +410,17 @@ test("gateway sends menu after commit, binds the actual returned message and edi
   expect(edit.mock.calls[0]).toBeDefined();
 });
 test("admin transport uses ordinary chat id and keyboard, edit not modified is safe", async () => {
-  const fake = vi.fn(async () =>
-    Response.json({
-      ok: true,
-      result: { message_id: 1, chat: { id: 100, type: "private" } },
-    }),
-  );
+  const fake = vi.fn(async () => Response.json({ ok: true, result: { message_id: 1, chat: { id: 100, type: "private" } } }));
   const transport = createTelegramTransport("42:synthetic", fake);
   const signal = new AbortController().signal;
   await transport.sendAdminMessage("100", "text", { inline_keyboard: [] }, signal);
-  fake.mockResolvedValueOnce(
-    Response.json({
-      ok: false,
-      error_code: 400,
-      description: "Bad Request: message is not modified",
-    }),
-  );
+  fake.mockResolvedValueOnce(Response.json({ ok: false, error_code: 400, description: "Bad Request: message is not modified" }));
   expect(await transport.editAdminMessage("100", 1, "text", { inline_keyboard: [] }, signal)).toBe(true);
   expect(fake).toHaveBeenCalledTimes(2);
 });
 
 test("tool permissions cannot override global disable or silently grant Business access", () => {
-  policy = {
-    ...DEFAULT_POLICY,
-    tools: { tavily: true, wikipedia: false, deepl: false },
-  };
+  policy = { ...DEFAULT_POLICY, tools: { tavily: true, wikipedia: false, deepl: false } };
   commit([connection(), incoming("denied")]);
   runCommand("/settings");
   click("👥 Business-диалоги");
@@ -588,11 +475,7 @@ test("clear Business preserves sent status, scrubs completed output and leaves O
   });
   click("Очистить память");
   click("Подтвердить очистку");
-  expect(storage.getOutbox(job.id)[0]).toMatchObject({
-    state: "sent",
-    content: "",
-    telegram_message_id: "123",
-  });
+  expect(storage.getOutbox(job.id)[0]).toMatchObject({ state: "sent", content: "", telegram_message_id: "123" });
   expect(storage.history(conversation.id)).toEqual([]);
   expect(storage.getSettings(conversation.id)?.allow_auto).toBe(true);
   expect(storage.history(chat().id)[0]?.content).toBe("ordinary content");
@@ -741,8 +624,7 @@ test("0% persists a refusal across restart and a later 100% setting", async () =
 
   expect(await attempt(1)).toBe(false);
 
-  storage.close();
-  storage = Storage.open(databasePath);
+  restart();
   click("100%");
 
   expect(storage.getPreferences("42", "100").reactionProbability).toBe(1);
@@ -804,8 +686,7 @@ test("duplicate delivery reuses one decision and one claim after restart", async
   const { attempt, transport, incoming } = reactionAttempt();
 
   expect(await attempt(1)).toBe(true);
-  storage.close();
-  storage = Storage.open(databasePath);
+  restart();
 
   commit([incoming]);
   commit([{ ...incoming, update_id: ++sequence }]);
@@ -930,9 +811,7 @@ test("a Business message without a connection cannot enter ordinary memory", () 
 });
 
 test("an invalid command entity length cannot open a menu or reach AI", () => {
-  const update = messageUpdate("/settings", {
-    entities: [{ type: "bot_command", offset: 0, length: 3 }],
-  });
+  const update = messageUpdate("/settings", { entities: [{ type: "bot_command", offset: 0, length: 3 }] });
 
   expect(commit([update])).toEqual([]);
   expect(jobCount()).toBe(0);

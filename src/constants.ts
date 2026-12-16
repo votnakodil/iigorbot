@@ -1,3 +1,6 @@
+export const POSITIVE_ID = /^[1-9]\d*$/;
+export const UPDATE_ID = /^(0|[1-9]\d*)$/;
+
 export const SECOND_MS = 1_000;
 export const MINUTE_MS = 60 * SECOND_MS;
 export const DAY_MS = 24 * 60 * MINUTE_MS;
@@ -19,24 +22,9 @@ export const MESSAGE_DIRECTION = { INCOMING: "incoming", MANUAL: "manual", BOT: 
 export type MessageDirection = (typeof MESSAGE_DIRECTION)[keyof typeof MESSAGE_DIRECTION];
 
 export const JOB_TYPE = { ORDINARY: "ordinary_text", BUSINESS: "business_text", INLINE: "inline_text", TRANSCRIBE: "transcribe" } as const;
-export const JOB_STATUS = {
-  QUEUED: "queued",
-  RUNNING: "running",
-  READY: "ready",
-  SENDING: "sending",
-  SENT: "sent",
-  UNCERTAIN: "uncertain",
-  CANCELLED: "cancelled",
-  DEAD: "dead",
-} as const;
+export const JOB_STATUS = { QUEUED: "queued", RUNNING: "running", READY: "ready", SENDING: "sending", SENT: "sent", UNCERTAIN: "uncertain", CANCELLED: "cancelled", DEAD: "dead" } as const;
 
-export const OUTBOX_STATE = {
-  PENDING: "pending",
-  SENDING: JOB_STATUS.SENDING,
-  SENT: JOB_STATUS.SENT,
-  CANCELLED: JOB_STATUS.CANCELLED,
-  UNCERTAIN: JOB_STATUS.UNCERTAIN,
-} as const;
+export const OUTBOX_STATE = { PENDING: "pending", SENDING: JOB_STATUS.SENDING, SENT: JOB_STATUS.SENT, CANCELLED: JOB_STATUS.CANCELLED, UNCERTAIN: JOB_STATUS.UNCERTAIN } as const;
 
 export const COMMAND_STATUS = { PENDING: "pending", CLAIMED: "claimed", CANCELLED: "cancelled", EXPIRED: "expired" } as const;
 

@@ -25,27 +25,11 @@ describe("loadConfig", () => {
 
     expect(config).toEqual({
       application: { environment: "test", logLevel: "debug" },
-      telegram: {
-        botToken: validEnvironment.TELEGRAM_BOT_TOKEN,
-        ownerUserId: validEnvironment.TELEGRAM_OWNER_USER_ID,
-      },
+      telegram: { botToken: validEnvironment.TELEGRAM_BOT_TOKEN, ownerUserId: validEnvironment.TELEGRAM_OWNER_USER_ID },
       storage: { sqlitePath: "/data/test.sqlite" },
-      ai: {
-        apiUrl: validEnvironment.AI_API_URL,
-        modelId: validEnvironment.AI_MODEL_ID,
-        contextTokens: 2048,
-        timeoutMs: 2000,
-      },
-      stt: {
-        apiUrl: validEnvironment.STT_API_URL,
-        modelId: validEnvironment.STT_MODEL_ID,
-        timeoutMs: 3000,
-      },
-      tools: {
-        tavily: { enabled: true, apiKey: "synthetic-search-key" },
-        wikipedia: { enabled: true },
-        deepl: { enabled: true, apiKey: "synthetic-translation-key" },
-      },
+      ai: { apiUrl: validEnvironment.AI_API_URL, modelId: validEnvironment.AI_MODEL_ID, contextTokens: 2048, timeoutMs: 2000 },
+      stt: { apiUrl: validEnvironment.STT_API_URL, modelId: validEnvironment.STT_MODEL_ID, timeoutMs: 3000 },
+      tools: { tavily: { enabled: true, apiKey: "synthetic-search-key" }, wikipedia: { enabled: true }, deepl: { enabled: true, apiKey: "synthetic-translation-key" } },
       conversation: {
         maxInteractions: 5,
         manualPauseMs: 60000,
@@ -61,19 +45,12 @@ describe("loadConfig", () => {
 
   test("uses safe defaults only for optional settings", () => {
     const config = loadConfig({ ...validEnvironment, NODE_ENV: undefined });
-    expect(config.application).toEqual({
-      environment: "development",
-      logLevel: "info",
-    });
+    expect(config.application).toEqual({ environment: "development", logLevel: "info" });
     expect(config.storage.sqlitePath).toBe("./data/iigorbot.sqlite");
     expect(config.ai.contextTokens).toBe(4096);
     expect(config.ai.timeoutMs).toBe(120000);
     expect(config.stt.timeoutMs).toBe(120000);
-    expect(config.tools).toEqual({
-      tavily: { enabled: false, apiKey: undefined },
-      wikipedia: { enabled: false },
-      deepl: { enabled: false, apiKey: undefined },
-    });
+    expect(config.tools).toEqual({ tavily: { enabled: false, apiKey: undefined }, wikipedia: { enabled: false }, deepl: { enabled: false, apiKey: undefined } });
     expect(config.conversation).toEqual({
       maxInteractions: 10,
       manualPauseMs: 300000,
@@ -87,10 +64,7 @@ describe("loadConfig", () => {
   });
 
   test.each([1, 32])("accepts a heavy operation limit of %i", (limit) => {
-    const config = loadConfig({
-      ...validEnvironment,
-      CONVERSATION_MAX_HEAVY_OPERATIONS: String(limit),
-    });
+    const config = loadConfig({ ...validEnvironment, CONVERSATION_MAX_HEAVY_OPERATIONS: String(limit) });
     expect(config.conversation.maxHeavyOperations).toBe(limit);
   });
 
@@ -141,20 +115,8 @@ describe("loadConfig", () => {
   });
 
   test("accepts explicit false and empty optional keys independently of other tools", () => {
-    const config = loadConfig({
-      ...validEnvironment,
-      NODE_ENV: "production",
-      TAVILY_ENABLED: "false",
-      TAVILY_API_KEY: "",
-      WIKIPEDIA_ENABLED: "true",
-      DEEPL_ENABLED: "false",
-      DEEPL_API_KEY: " ",
-    });
-    expect(config.tools).toEqual({
-      tavily: { enabled: false, apiKey: undefined },
-      wikipedia: { enabled: true },
-      deepl: { enabled: false, apiKey: undefined },
-    });
+    const config = loadConfig({ ...validEnvironment, NODE_ENV: "production", TAVILY_ENABLED: "false", TAVILY_API_KEY: "", WIKIPEDIA_ENABLED: "true", DEEPL_ENABLED: "false", DEEPL_API_KEY: " " });
+    expect(config.tools).toEqual({ tavily: { enabled: false, apiKey: undefined }, wikipedia: { enabled: true }, deepl: { enabled: false, apiKey: undefined } });
   });
 
   test.each([
@@ -174,13 +136,7 @@ describe("loadConfig", () => {
 
   test("reports parameter names without exposing any input values", () => {
     const secret = "synthetic-sensitive-value";
-    const load = () =>
-      loadConfig({
-        ...validEnvironment,
-        TELEGRAM_BOT_TOKEN: secret,
-        AI_API_URL: `https://user:${secret}@example.invalid`,
-        TAVILY_API_KEY: secret,
-      });
+    const load = () => loadConfig({ ...validEnvironment, TELEGRAM_BOT_TOKEN: secret, AI_API_URL: `https://user:${secret}@example.invalid`, TAVILY_API_KEY: secret });
     expect(load).toThrow(ConfigurationError);
     expect(load).toThrow("TELEGRAM_BOT_TOKEN");
     expect(load).toThrow("AI_API_URL");
@@ -196,4 +152,35 @@ describe("loadConfig", () => {
 
 test.each(["999", "86400001", "1000.5", "invalid"])("rejects unsafe manual pause %s", (value) => {
   expect(() => loadConfig({ ...validEnvironment, CONVERSATION_MANUAL_PAUSE_MS: value })).toThrow(ConfigurationError);
+});
+
+test.each(["http://localhost:8080/v1", "https://127.0.0.1:8443", "HTTP://[::1]:9000", "  hTtPs://example.invalid/path?q=1#hash  ", "https://host.invalid\\folder", "https:////localhost:1234"])(
+  "preserves the trimmed HTTP endpoint %s for both services",
+  (url) => {
+    const config = loadConfig({ ...validEnvironment, AI_API_URL: url, STT_API_URL: url });
+    expect(config.ai.apiUrl).toBe(url.trim());
+    expect(config.stt.apiUrl).toBe(url.trim());
+  },
+);
+
+test.each([
+  "https:localhost",
+  "http:/localhost",
+  "http:\\\\localhost",
+  "https:/\\localhost",
+  "https://",
+  "http://[::1",
+  "https://example.invalid:65536",
+  "file:///tmp/example",
+  "ftp://localhost",
+  "http://user@localhost",
+  "https://:pass@localhost",
+])("rejects invalid service endpoints and credentials in %s", (url) => {
+  const load = () => loadConfig({ ...validEnvironment, AI_API_URL: url, STT_API_URL: url });
+  expect(load).toThrow("Invalid or missing configuration parameters: AI_API_URL, STT_API_URL");
+});
+
+test("reports all independent configuration conflicts in the original order", () => {
+  const env = { ...validEnvironment, TAVILY_ENABLED: "true", DEEPL_ENABLED: "true", CONVERSATION_MERGE_WINDOW_MS: "101", CONVERSATION_MERGE_MAX_WAIT_MS: "100" };
+  expect(() => loadConfig(env)).toThrow("Invalid or missing configuration parameters: TAVILY_API_KEY, DEEPL_API_KEY, CONVERSATION_MERGE_MAX_WAIT_MS");
 });

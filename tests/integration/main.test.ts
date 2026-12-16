@@ -11,14 +11,8 @@ const entry = fileURLToPath(new URL("../../src/main.ts", import.meta.url));
 function run(environment: NodeJS.ProcessEnv, cwd?: string) {
   const temporaryDirectory = cwd ?? mkdtempSync(join(tmpdir(), "iigorbot-config-test-"));
   try {
-    return spawnSync(process.execPath, ["--env-file-if-exists=.env", entry], {
-      env: {
-        ...environment,
-        NODE_V8_COVERAGE: process.env.NODE_V8_COVERAGE,
-      },
-      cwd: temporaryDirectory,
-      encoding: "utf8",
-    });
+    const env = { ...environment, NODE_V8_COVERAGE: process.env.NODE_V8_COVERAGE };
+    return spawnSync(process.execPath, ["--env-file-if-exists=.env", entry], { env, cwd: temporaryDirectory, encoding: "utf8" });
   } finally {
     if (cwd === undefined) {
       rmSync(temporaryDirectory, { recursive: true, force: true });
@@ -86,10 +80,7 @@ test("configuration failure does not create database or parent directory", () =>
 test("initializes and reopens a temporary SQLite file", () => {
   const cwd = mkdtempSync(join(tmpdir(), "iigorbot-main-"));
   try {
-    const environment = {
-      ...validEnvironment,
-      SQLITE_PATH: join(cwd, "data", "test.sqlite"),
-    };
+    const environment = { ...validEnvironment, SQLITE_PATH: join(cwd, "data", "test.sqlite") };
     expect(run(environment, cwd).status).toBe(0);
     expect(existsSync(environment.SQLITE_PATH)).toBe(true);
     expect(run(environment, cwd).status).toBe(0);

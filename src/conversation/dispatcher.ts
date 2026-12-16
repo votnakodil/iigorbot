@@ -5,12 +5,7 @@ import { DeliveryRefusal, type TelegramTransport, validReaction } from "../teleg
 
 export type Delivery = { state: "confirmed"; messageId: string | null; text?: string } | { state: "refused"; retryMs?: number } | { state: "cancelled" | "uncertain" };
 
-const sentMessage = zod.object({
-  message_id: zod.int().positive(),
-  chat: zod.object({ id: zod.int() }),
-  text: zod.string().min(1),
-  business_connection_id: zod.string().optional(),
-});
+const sentMessage = zod.object({ message_id: zod.int().positive(), chat: zod.object({ id: zod.int() }), text: zod.string().min(1), business_connection_id: zod.string().optional() });
 
 export async function dispatch(part: Outbox, transport: TelegramTransport, signal: AbortSignal): Promise<Delivery> {
   if (signal.aborted) {

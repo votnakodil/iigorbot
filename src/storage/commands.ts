@@ -1,6 +1,6 @@
 import type { Database } from "node:sqlite";
 import { z as zod } from "zod";
-import { COMMAND_STATUS, JOB_STATUS, JOB_TYPE, MINUTE_MS } from "../constants.ts";
+import { COMMAND_STATUS, JOB_STATUS, JOB_TYPE, MINUTE_MS, POSITIVE_ID } from "../constants.ts";
 import type { AudioInput } from "../interactions.ts";
 import { get, run } from "./database.ts";
 import type { Jobs } from "./jobs.ts";
@@ -108,12 +108,12 @@ export function commandStore(database: Database, jobs: Jobs) {
       updated_at: now,
     });
     run(database, CLAIM_TRANSCRIPTION, COMMAND_STATUS.CLAIMED, key, conversation.id, ownerId);
-    run(database, "INSERT OR IGNORE INTO message_tombstones (conversation_id, message_id) VALUES (?, ?)", conversation.id, audio.messageId);
+    registerCommand(conversation.id, audio.messageId);
     return true;
   }
 
   function bindAdminMenu(botId: string, ownerId: string, token: string, messageId: string) {
-    if (!/^[1-9]\d*$/.test(messageId)) {
+    if (!POSITIVE_ID.test(messageId)) {
       return;
     }
     run(database, BIND_MENU, messageId, botId, ownerId, token);
@@ -142,13 +142,5 @@ export function commandStore(database: Database, jobs: Jobs) {
     run(database, CANCEL_PENDING, COMMAND_STATUS.CANCELLED, id, ownerId, COMMAND_STATUS.PENDING);
   }
 
-  return {
-    pending,
-    transcription,
-    bindAdminMenu,
-    saveMenu,
-    menuChoices,
-    registerCommand,
-    cancelPending,
-  };
+  return { pending, transcription, bindAdminMenu, saveMenu, menuChoices, registerCommand, cancelPending };
 }

@@ -6,12 +6,7 @@ import { get, run } from "./database.ts";
 import { atomic } from "./migrations.ts";
 import type { ConversationIdentity } from "./models.ts";
 
-const sourceSchema = zod.object({
-  conversationId: zod.string(),
-  jobId: zod.string(),
-  allowed: zod.union([zod.literal(0), zod.literal(1)]).nullable(),
-  blocked: zod.int(),
-});
+const sourceSchema = zod.object({ conversationId: zod.string(), jobId: zod.string(), allowed: zod.union([zod.literal(0), zod.literal(1)]).nullable(), blocked: zod.int() });
 
 const REACTABLE_STATUSES = [JOB_STATUS.QUEUED, JOB_STATUS.RUNNING, JOB_STATUS.READY] as const;
 

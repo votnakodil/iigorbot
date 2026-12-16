@@ -5,11 +5,7 @@ import { all, get, run } from "./database.ts";
 import { atomic } from "./migrations.ts";
 import { type Conversation, type Job, jobInput, jobRow, type Outbox, outboxInput, outboxRow, type UpdateInput } from "./models.ts";
 
-const TEXT_JOB = {
-  [CONVERSATION_MODE.ORDINARY]: JOB_TYPE.ORDINARY,
-  [CONVERSATION_MODE.BUSINESS]: JOB_TYPE.BUSINESS,
-  [CONVERSATION_MODE.INLINE]: JOB_TYPE.INLINE,
-} as const;
+const TEXT_JOB = { [CONVERSATION_MODE.ORDINARY]: JOB_TYPE.ORDINARY, [CONVERSATION_MODE.BUSINESS]: JOB_TYPE.BUSINESS, [CONVERSATION_MODE.INLINE]: JOB_TYPE.INLINE } as const;
 
 // Text is mandatory when present. For a reaction-only reply, every reaction counts.
 // MIN over SQLite booleans is true only when every selected row is confirmed.
@@ -184,21 +180,9 @@ export function jobStore(database: Database, conversations: Conversations, merge
     writePart(validated);
   }
 
-  function writePart(validated: Outbox) {
-    run(
-      database,
-      INSERT_OUTBOX,
-      validated.id,
-      validated.job_id,
-      validated.part,
-      JSON.stringify(validated.destination),
-      validated.content,
-      validated.state,
-      validated.attempts,
-      validated.telegram_message_id,
-      validated.sent_at,
-      validated.generation,
-    );
+  function writePart(output: Outbox) {
+    const { id, job_id, part, destination, content, state, attempts, telegram_message_id, sent_at, generation } = output;
+    run(database, INSERT_OUTBOX, id, job_id, part, JSON.stringify(destination), content, state, attempts, telegram_message_id, sent_at, generation);
   }
 
   function getOutbox(jobId: string) {
@@ -235,41 +219,25 @@ export function jobStore(database: Database, conversations: Conversations, merge
       created_at: date,
       turn_id: group.leader ?? key,
     });
-    insertJob(
-      {
-        id: key,
-        conversation_id: conversation.id,
-        generation: conversation.generation,
-        type: TEXT_JOB[conversation.mode],
-        payload: {
-          message_id: message.id,
-          ...(inline ? { inline_message_id: inline.messageId, result_id: inline.resultId } : {}),
-        },
-        status: JOB_STATUS.QUEUED,
-        attempt: 0,
-        not_before: group.deadline,
-        lease_until: null,
-        idempotency_key: key,
-        error_code: null,
-        created_at: update.received_at,
-        updated_at: now,
-      },
-      group.leader,
-    );
+    const job: Job = {
+      id: key,
+      conversation_id: conversation.id,
+      generation: conversation.generation,
+      type: TEXT_JOB[conversation.mode],
+      payload: { message_id: message.id, ...(inline ? { inline_message_id: inline.messageId, result_id: inline.resultId } : {}) },
+      status: JOB_STATUS.QUEUED,
+      attempt: 0,
+      not_before: group.deadline,
+      lease_until: null,
+      idempotency_key: key,
+      error_code: null,
+      created_at: update.received_at,
+      updated_at: now,
+    };
+    insertJob(job, group.leader);
   }
 
-  return {
-    addJob,
-    insertJob,
-    getJob,
-    addOutbox,
-    insertOutbox,
-    writePart,
-    getOutbox,
-    saveJobWithOutbox,
-    queueIncoming,
-    sealGroup,
-  };
+  return { addJob, insertJob, getJob, addOutbox, insertOutbox, writePart, getOutbox, saveJobWithOutbox, queueIncoming, sealGroup };
 }
 
 export type Jobs = ReturnType<typeof jobStore>;

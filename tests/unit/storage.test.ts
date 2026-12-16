@@ -4,28 +4,14 @@ import { z as zod } from "zod";
 import { type ConversationIdentity, type Job, type MessageInput, type Outbox, type Settings, Storage, type UpdateInput } from "../../src/storage/index.ts";
 import { atomic, migrate, migrations } from "../../src/storage/migrations.ts";
 
-const identity: ConversationIdentity = {
-  bot_id: "90071992547409999",
-  mode: "ordinary",
-  connection_id: "",
-  scope_id: "90071992547409997",
-};
+const identity: ConversationIdentity = { bot_id: "90071992547409999", mode: "ordinary", connection_id: "", scope_id: "90071992547409997" };
 const at = 1_700_000_000_000;
 
 let storage: Storage;
 let conversation: string;
 
 function message(overrides: Partial<MessageInput> = {}): MessageInput {
-  return {
-    conversation_id: conversation,
-    role: "user",
-    source_update_id: null,
-    source_message_id: null,
-    content: "synthetic",
-    created_at: at,
-    turn_id: "turn-1",
-    ...overrides,
-  };
+  return { conversation_id: conversation, role: "user", source_update_id: null, source_message_id: null, content: "synthetic", created_at: at, turn_id: "turn-1", ...overrides };
 }
 
 function job(overrides: Partial<Job> = {}): Job {
@@ -48,30 +34,11 @@ function job(overrides: Partial<Job> = {}): Job {
 }
 
 function part(overrides: Partial<Outbox> = {}): Outbox {
-  return {
-    id: "part-1",
-    job_id: "job-1",
-    part: 0,
-    destination: identity,
-    content: "synthetic",
-    state: "pending",
-    attempts: 0,
-    telegram_message_id: null,
-    sent_at: null,
-    generation: 0,
-    ...overrides,
-  };
+  return { id: "part-1", job_id: "job-1", part: 0, destination: identity, content: "synthetic", state: "pending", attempts: 0, telegram_message_id: null, sent_at: null, generation: 0, ...overrides };
 }
 
 function update(overrides: Partial<UpdateInput> = {}): UpdateInput {
-  return {
-    bot_id: identity.bot_id,
-    update_id: "90071992547410001",
-    received_at: at,
-    type: "message",
-    disposition: "accepted",
-    ...overrides,
-  };
+  return { bot_id: identity.bot_id, update_id: "90071992547410001", received_at: at, type: "message", disposition: "accepted", ...overrides };
 }
 
 beforeEach(() => {
@@ -115,10 +82,7 @@ describe("conversation memory", () => {
   });
 
   test("deduplicates only source messages in the same conversation", () => {
-    const other = storage.createConversation({
-      ...identity,
-      scope_id: "other",
-    }).id;
+    const other = storage.createConversation({ ...identity, scope_id: "other" }).id;
     const externalId = "90071992547409999";
     storage.addMessage(message({ source_message_id: externalId, source_update_id: "123" }));
 
@@ -129,19 +93,13 @@ describe("conversation memory", () => {
   });
 
   test("sets state and clears only target history, increments generation and cancels pending work", () => {
-    const other = storage.createConversation({
-      ...identity,
-      scope_id: "other",
-    }).id;
+    const other = storage.createConversation({ ...identity, scope_id: "other" }).id;
     storage.addMessage(message());
     storage.addMessage(message({ conversation_id: other }));
     storage.saveJobWithOutbox(job(), [part()]);
     storage.saveJobWithOutbox(job({ id: "job-2", idempotency_key: "key-2", status: "uncertain" }), [part({ id: "part-2", job_id: "job-2", state: "uncertain" })]);
     storage.addJob(job({ id: "other-job", conversation_id: other }));
-    expect(storage.setConversationState(conversation, "active", at + 100, at)).toMatchObject({
-      state: "active",
-      manual_until: at + 100,
-    });
+    expect(storage.setConversationState(conversation, "active", at + 100, at)).toMatchObject({ state: "active", manual_until: at + 100 });
     expect(storage.clearHistory(conversation, at + 1).generation).toBe(1);
     expect(storage.history(conversation)).toEqual([]);
     expect(storage.history(other)).toHaveLength(1);
@@ -167,10 +125,7 @@ describe("conversation memory", () => {
     storage.saveSettings(settings);
     expect(storage.getSettings(conversation)).toEqual(settings);
     storage.saveSettings({ ...settings, allow_auto: false, owner_pause: true });
-    expect(storage.getSettings(conversation)).toMatchObject({
-      allow_auto: false,
-      owner_pause: true,
-    });
+    expect(storage.getSettings(conversation)).toMatchObject({ allow_auto: false, owner_pause: true });
     expect(storage.getSettings("other")).toBeUndefined();
     expect(() => storage.saveSettings({ ...settings, conversation_id: "other" })).toThrow("FOREIGN KEY constraint failed");
   });
@@ -250,10 +205,7 @@ describe("jobs, outbox and updates", () => {
   });
 
   test("rejects cross-bot jobs and updates", () => {
-    const other = storage.createConversation({
-      ...identity,
-      bot_id: "other",
-    }).id;
+    const other = storage.createConversation({ ...identity, bot_id: "other" }).id;
     const processedUpdate = update();
     const foreignJob = job({ conversation_id: other });
     const batch = [{ update: processedUpdate, jobs: [foreignJob] }];
@@ -264,10 +216,7 @@ describe("jobs, outbox and updates", () => {
   });
 
   test("keeps idempotency scoped to a conversation", () => {
-    const other = storage.createConversation({
-      ...identity,
-      scope_id: "other",
-    }).id;
+    const other = storage.createConversation({ ...identity, scope_id: "other" }).id;
     storage.addJob(job());
     expect(() => storage.addJob(job({ id: "duplicate" }))).toThrow("UNIQUE constraint failed: jobs.conversation_id, jobs.idempotency_key");
     storage.addJob(job({ id: "other", conversation_id: other }));
@@ -291,15 +240,7 @@ describe("jobs, outbox and updates", () => {
 describe("migration and transaction mechanism", () => {
   test("rolls back schema and version on invalid migration", () => {
     using database = new Database(":memory:");
-    expect(() =>
-      migrate(database, [
-        ...migrations,
-        {
-          version: 7,
-          sql: "CREATE TABLE test_failure (id INTEGER); INVALID SQL;",
-        },
-      ]),
-    ).toThrow(/INVALID.*syntax error/);
+    expect(() => migrate(database, [...migrations, { version: 7, sql: "CREATE TABLE test_failure (id INTEGER); INVALID SQL;" }])).toThrow(/INVALID.*syntax error/);
     expect(database.prepare("PRAGMA user_version").get()?.user_version).toBe(0);
     expect(database.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all()).toEqual([]);
     migrate(database);
@@ -365,4 +306,9 @@ test("rejects async callbacks before executing them", () => {
     }),
   ).toThrow("Async");
   expect(called).toBe(false);
+});
+
+test.each(["01", "-1", "1.0", " 3", "1e2"])("rejects noncanonical update ID %s without advancing the cursor", (id) => {
+  expect(() => storage.saveCursor(identity.bot_id, undefined, [id], at)).toThrow("Invalid or unprocessed polling prefix");
+  expect(storage.getCursor(identity.bot_id)).toBeUndefined();
 });

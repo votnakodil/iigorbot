@@ -1,6 +1,6 @@
 import type { ReactionTypeEmoji } from "grammy/types";
 import { z as zod } from "zod";
-import { CONVERSATION_MODE, INTENT, type JOB_ERROR, JOB_TYPE, MAX_GROUP_SIZE, MAX_REPLY_PARTS, RESULT } from "../constants.ts";
+import { CONVERSATION_MODE, INTENT, type JOB_ERROR, JOB_TYPE, MAX_GROUP_SIZE, MAX_REPLY_PARTS, POSITIVE_ID, RESULT } from "../constants.ts";
 import type { AudioInput } from "../interactions.ts";
 import type { Conversation, Outbox } from "../storage/models.ts";
 import { validReaction } from "../telegram/api.ts";
@@ -15,10 +15,7 @@ type Input =
 
 export type Task = Input & { id: string; attempt: number; conversation: Conversation };
 
-const reaction = zod.strictObject({
-  messageId: zod.string().regex(/^[1-9]\d*$/),
-  emoji: zod.custom<ReactionTypeEmoji["emoji"]>(validReaction),
-});
+const reaction = zod.strictObject({ messageId: zod.string().regex(POSITIVE_ID), emoji: zod.custom<ReactionTypeEmoji["emoji"]>(validReaction) });
 
 const intent = zod.enum(INTENT).optional();
 const reply = zod.strictObject({

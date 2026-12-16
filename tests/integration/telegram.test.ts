@@ -9,27 +9,9 @@ import { migrate, migrations } from "../../src/storage/migrations.ts";
 import type { TelegramTransport } from "../../src/telegram/api.ts";
 import { validEnvironment } from "../config-fixture.ts";
 
-const identity = {
-  bot_id: "42",
-  mode: "ordinary",
-  connection_id: "",
-  scope_id: "100",
-} as const;
-const me = {
-  id: 42,
-  is_bot: true,
-  first_name: "Synthetic",
-  username: "synthetic_bot",
-};
-const update = {
-  update_id: 123,
-  message: {
-    message_id: 1,
-    chat: { id: 100, type: "private" },
-    from: { id: 100, is_bot: false },
-    text: "synthetic text",
-  },
-};
+const identity = { bot_id: "42", mode: "ordinary", connection_id: "", scope_id: "100" } as const;
+const me = { id: 42, is_bot: true, first_name: "Synthetic", username: "synthetic_bot" };
+const update = { update_id: 123, message: { message_id: 1, chat: { id: 100, type: "private" }, from: { id: 100, is_bot: false }, text: "synthetic text" } };
 let temporaryDirectory: string;
 let databasePath: string;
 
@@ -44,11 +26,7 @@ afterEach(() => {
 });
 
 function environment() {
-  return {
-    ...validEnvironment,
-    TELEGRAM_OWNER_USER_ID: "100",
-    SQLITE_PATH: databasePath,
-  };
+  return { ...validEnvironment, TELEGRAM_OWNER_USER_ID: "100", SQLITE_PATH: databasePath };
 }
 
 test("application commits data before confirmation, reopens and does not duplicate; closes after signal", async () => {
@@ -141,12 +119,7 @@ test("migration v1 preserves data and assigns epoch zero", () => {
   const storage = Storage.open(databasePath);
   try {
     expect(storage.diagnostics().schemaVersion).toBe(6);
-    expect(storage.getCursor("42")).toEqual({
-      bot_id: "42",
-      last_committed_offset: "11",
-      updated_at: 100,
-      epoch: 0,
-    });
+    expect(storage.getCursor("42")).toEqual({ bot_id: "42", last_committed_offset: "11", updated_at: 100, epoch: 0 });
     expect(storage.hasUpdate("42", "10")).toBe(true);
   } finally {
     storage.close();
@@ -181,14 +154,7 @@ test("restart immediately after commit before next getUpdates preserves offset",
       first.abort();
     }
   };
-  expect(
-    await runApplication({
-      environment: environment(),
-      transportFactory: () => ({ getMe: async () => me, getUpdates: before }),
-      signal: first.signal,
-      log,
-    }),
-  ).toBe(0);
+  expect(await runApplication({ environment: environment(), transportFactory: () => ({ getMe: async () => me, getUpdates: before }), signal: first.signal, log })).toBe(0);
   expect(before).toHaveBeenCalledOnce();
   const second = new AbortController();
   const after = vi.fn(async (req: { offset?: number }) => {
@@ -196,14 +162,7 @@ test("restart immediately after commit before next getUpdates preserves offset",
     second.abort();
     return [];
   });
-  expect(
-    await runApplication({
-      environment: environment(),
-      transportFactory: () => ({ getMe: async () => me, getUpdates: after }),
-      signal: second.signal,
-      log: () => {},
-    }),
-  ).toBe(0);
+  expect(await runApplication({ environment: environment(), transportFactory: () => ({ getMe: async () => me, getUpdates: after }), signal: second.signal, log: () => {} })).toBe(0);
   expect(after).toHaveBeenCalledOnce();
   using database = new Database(databasePath);
   expect(database.prepare("SELECT COUNT(*) AS count FROM jobs").get()?.count).toBe(1);

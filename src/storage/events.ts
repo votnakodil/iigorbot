@@ -5,7 +5,7 @@ import type { StoredAction, StoredEvent } from "../interactions.ts";
 import type { Conversations } from "./conversations.ts";
 import { get, run } from "./database.ts";
 import type { Jobs } from "./jobs.ts";
-import type { UpdateInput } from "./models.ts";
+import type { ConversationIdentity, UpdateInput } from "./models.ts";
 import type { AdminStore } from "./settings.ts";
 
 const ACTIVE_WORK = `
@@ -14,10 +14,7 @@ const ACTIVE_WORK = `
 `;
 const INLINE_LIFETIME_MS = 15 * MINUTE_MS;
 
-const inlinePayload = zod.object({
-  inline_message_id: zod.string(),
-  result_id: zod.string(),
-});
+const inlinePayload = zod.object({ inline_message_id: zod.string(), result_id: zod.string() });
 
 const MARK_DELETED = `
   INSERT OR IGNORE INTO business_events (conversation_id, message_id, kind)
@@ -119,13 +116,14 @@ export function eventStore(database: Database, conversations: Conversations, job
         return;
       }
       if (event.direction === MESSAGE_DIRECTION.MANUAL) {
-        if (!event.edited && run(database, RECORD_MANUAL_REPLY, chat.id, event.messageId).changes) {
-          const generation = chat.generation;
-          conversations.pauseBusiness(chat.id, now, event.date);
-          // A delayed manual reply still invalidates work queued before downtime.
-          if (conversations.conversation(chat.id).generation === generation && get(database, ACTIVE_WORK, chat.id, generation)) {
-            conversations.invalidateConversation(chat.id, now);
-          }
+        if (event.edited || !run(database, RECORD_MANUAL_REPLY, chat.id, event.messageId).changes) {
+          return;
+        }
+        const generation = chat.generation;
+        conversations.pauseBusiness(chat.id, now, event.date);
+        // A delayed manual reply still invalidates work queued before downtime.
+        if (conversations.conversation(chat.id).generation === generation && get(database, ACTIVE_WORK, chat.id, generation)) {
+          conversations.invalidateConversation(chat.id, now);
         }
         return;
       }
@@ -161,27 +159,16 @@ export function eventStore(database: Database, conversations: Conversations, job
       }
 
       run(database, SAVE_INLINE_QUERY, botId, event.resultId, event.ownerId, event.query, now + INLINE_LIFETIME_MS);
-      actions.push({
-        kind: RESPONSE.ANSWER,
-        queryId: event.queryId,
-        resultId: event.resultId,
-      });
+      actions.push({ kind: RESPONSE.ANSWER, queryId: event.queryId, resultId: event.resultId });
       return;
     }
 
     const row = get(database, FIND_INLINE_QUERY, botId, event.resultId, now);
 
+    const identity: ConversationIdentity = { bot_id: botId, mode: CONVERSATION_MODE.INLINE, connection_id: "", scope_id: event.ownerId };
     if (event.kind === EVENT.CALLBACK) {
       // Informational button only; never creates a job or recovers missing feedback.
-      const chat =
-        event.ownerId && row?.owner_id === event.ownerId
-          ? conversations.getConversation({
-              bot_id: botId,
-              mode: CONVERSATION_MODE.INLINE,
-              connection_id: "",
-              scope_id: event.ownerId,
-            })
-          : undefined;
+      const chat = event.ownerId && row?.owner_id === event.ownerId ? conversations.getConversation(identity) : undefined;
       const job = chat && jobs.getJob(JSON.stringify([chat.id, event.inlineId]));
       const payload = inlinePayload.safeParse(job?.payload);
       const valid = payload.success && payload.data.inline_message_id === event.inlineId && payload.data.result_id === event.resultId;
@@ -191,11 +178,8 @@ export function eventStore(database: Database, conversations: Conversations, job
     if (!row || row.owner_id !== event.ownerId || row.query !== event.query) {
       return;
     }
-    const conversation = conversations.createConversation({ bot_id: botId, mode: CONVERSATION_MODE.INLINE, connection_id: "", scope_id: event.ownerId }, now);
-    jobs.queueIncoming(conversation, event.inlineId, event.query, update, now, now, {
-      messageId: event.inlineId,
-      resultId: event.resultId,
-    });
+    const conversation = conversations.createConversation(identity, now);
+    jobs.queueIncoming(conversation, event.inlineId, event.query, update, now, now, { messageId: event.inlineId, resultId: event.resultId });
   }
 
   return { applyEvent };

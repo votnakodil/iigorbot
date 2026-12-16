@@ -9,12 +9,7 @@ let temporaryDirectory: string;
 let databasePath: string;
 let storage: Storage | undefined;
 
-const identity = {
-  bot_id: "123",
-  mode: "ordinary",
-  connection_id: "",
-  scope_id: "456",
-} as const;
+const identity = { bot_id: "123", mode: "ordinary", connection_id: "", scope_id: "456" } as const;
 
 beforeEach(() => {
   temporaryDirectory = mkdtempSync(join(tmpdir(), "iigorbot-storage-"));
@@ -31,14 +26,7 @@ test("creates private file and parent, uses WAL", () => {
   storage = Storage.open(databasePath);
 
   expect(existsSync(databasePath)).toBe(true);
-  expect(storage.diagnostics()).toEqual({
-    sqliteVersion: expect.stringMatching(/^3\./),
-    schemaVersion: 6,
-    journalMode: "wal",
-    synchronous: 2,
-    foreignKeys: 1,
-    busyTimeout: 2000,
-  });
+  expect(storage.diagnostics()).toEqual({ sqliteVersion: expect.stringMatching(/^3\./), schemaVersion: 6, journalMode: "wal", synchronous: 2, foreignKeys: 1, busyTimeout: 2000 });
   expect(statSync(databasePath).mode & 0o777).toBe(0o600);
   expect(statSync(join(temporaryDirectory, "nested")).mode & 0o777).toBe(0o700);
 });
@@ -133,15 +121,7 @@ test("refuses a newer schema and releases failed initialization connection", () 
 test("online backup restores committed WAL data without overwriting destinations", async () => {
   storage = Storage.open(databasePath);
   const row = storage.createConversation(identity);
-  storage.addMessage({
-    conversation_id: row.id,
-    role: "user",
-    source_update_id: null,
-    source_message_id: "123",
-    content: "backup-test",
-    created_at: 123,
-    turn_id: "turn",
-  });
+  storage.addMessage({ conversation_id: row.id, role: "user", source_update_id: null, source_message_id: "123", content: "backup-test", created_at: 123, turn_id: "turn" });
   const backup = join(temporaryDirectory, "restore", "backup.sqlite");
   const running = storage.backupTo(backup);
   expect(() => storage?.close()).toThrow("Backup in progress");

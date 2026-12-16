@@ -8,7 +8,7 @@ import { JOB_TYPE } from "../../src/constants.ts";
 import { DEFAULT_POLICY } from "../../src/preferences.ts";
 import { Storage } from "../../src/storage/index.ts";
 
-const at = 1700000001000;
+const reservedAt = 1_700_000_001_000;
 const options = { botId: "42", ownerId: "100", types: [JOB_TYPE.ORDINARY], policy: DEFAULT_POLICY };
 
 test.each(["reserved", "processed", "outbox", "sending", "receipt", "retry", "failure", "notifying"])("WAL survives process death at %s", (point) => {
@@ -20,31 +20,35 @@ test.each(["reserved", "processed", "outbox", "sending", "receipt", "retry", "fa
     const storage = Storage.open(path);
     try {
       const queue = storage.queue(options);
-      using db = new Database(path);
-      expect(db.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
-      expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
-      const id = String(db.prepare("SELECT id FROM jobs WHERE leader_id IS NULL").get()?.id);
-      const now = at + 300000;
+      using database = new Database(path);
+      expect(database.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
+      expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+
+      const id = String(database.prepare("SELECT id FROM jobs WHERE leader_id IS NULL").get()?.id);
+      const now = reservedAt + 300_000;
       queue.notifications.recover(now);
       queue.recover(now, []);
       expect(queue.recover(now, [])).toEqual({});
-      expect(db.prepare("SELECT COUNT(*) AS count FROM jobs").get()?.count).toBe(2);
+      expect(database.prepare("SELECT COUNT(*) AS count FROM jobs").get()?.count).toBe(2);
+
       if (point === "reserved" || point === "processed" || point === "retry") {
-        const due = (point === "retry" ? at : now) + 2000;
+        const due = (point === "retry" ? reservedAt : now) + 2000;
         expect(queue.reserve(due - 1, [])).toEqual({ at: due });
         expect(queue.reserve(due, []).task).toMatchObject({ id, attempt: 2, messages: [{ messageId: "1" }, { messageId: "2" }] });
         expect(queue.reserve(due, [])).toEqual({});
         return;
       }
+
       expect(queue.reserve(now, [])).toEqual({});
       if (point === "outbox" || point === "receipt") {
         const part = queue.takePart(now, []).part;
         expect(part?.content).toBe(point === "receipt" ? "two" : "one");
         if (point === "receipt") {
-          expect(storage.getOutbox(id)[0]).toMatchObject({ telegram_message_id: "90", sent_at: at, state: "sent" });
+          expect(storage.getOutbox(id)[0]).toMatchObject({ telegram_message_id: "90", sent_at: reservedAt, state: "sent" });
         }
         return;
       }
+
       expect(queue.takePart(now, [])).toEqual({});
       if (point === "sending") {
         expect(storage.getOutbox(id).map((part) => part.state)).toEqual(["uncertain", "cancelled"]);
@@ -52,7 +56,8 @@ test.each(["reserved", "processed", "outbox", "sending", "receipt", "retry", "fa
       } else {
         expect(storage.getJob(id)?.status).toBe("dead");
       }
-      const state = db.prepare("SELECT state FROM notifications").all();
+
+      const state = database.prepare("SELECT state FROM notifications").all();
       expect(state).toEqual([{ state: point === "notifying" ? "uncertain" : "pending" }]);
       expect(Boolean(queue.notifications.take(now, []).notice)).toBe(point !== "notifying");
       expect(queue.notifications.take(now, [])).toEqual({});

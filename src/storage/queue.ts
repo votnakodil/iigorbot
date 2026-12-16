@@ -21,6 +21,7 @@ export type QueueOptions = { processorTimeoutMs?: number | undefined; log?: (eve
 const deliveryIntent = zod.object({ intent: zod.enum(INTENT) });
 const CONFIRMED_REPLY = `SELECT 1 FROM jobs WHERE id=? AND ${DELIVERY_COMPLETE}`;
 const inputMessage = zod.object({ messageId: zod.string().min(1), text: zod.string(), date: zod.int() });
+const groupMessages = zod.array(inputMessage).min(1).max(MAX_GROUP_SIZE);
 const inline = zod.object({ inline_message_id: zod.string().min(1), result_id: zod.string().min(1) });
 
 const MIN_DELIVERY_DELAY_MS = 300;
@@ -112,22 +113,23 @@ const MARK_SENT = `
   WHERE id = ? AND state = 'sending'
 `;
 
-function readTask(database: Database, job: Job, conversation: Conversation): Task | undefined {
+function readTask(job: Job, conversation: Conversation, rows: ReturnType<typeof all> | undefined): Task | undefined {
   const { id, type } = job;
   const attempt = job.attempt + 1;
   if (type === JOB_TYPE.TRANSCRIBE && conversation.mode === CONVERSATION_MODE.ORDINARY) {
     return { id, type, attempt, conversation, audio: audioSchema.parse(job.payload) };
   }
 
-  const rows = all(database, GROUP_MESSAGES, conversation.id, id, MAX_GROUP_SIZE + 1);
-  const messages = zod.array(inputMessage).min(1).max(MAX_GROUP_SIZE).parse(rows);
+  const messages = groupMessages.parse(rows);
   if (type === JOB_TYPE.INLINE && conversation.mode === CONVERSATION_MODE.INLINE) {
     const inlineId = inline.parse(job.payload).inline_message_id;
     if (messages.length === 1 && messages[0]?.messageId === inlineId) {
       return { id, type, attempt, conversation, messages, inlineId };
     }
   }
-  if ((type === JOB_TYPE.ORDINARY && conversation.mode === CONVERSATION_MODE.ORDINARY) || (type === JOB_TYPE.BUSINESS && conversation.mode === CONVERSATION_MODE.BUSINESS)) {
+  const ordinary = type === JOB_TYPE.ORDINARY && conversation.mode === CONVERSATION_MODE.ORDINARY;
+  const business = type === JOB_TYPE.BUSINESS && conversation.mode === CONVERSATION_MODE.BUSINESS;
+  if (ordinary || business) {
     return { id, type, attempt, conversation, messages };
   }
   return undefined;
@@ -152,12 +154,17 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
     return chat.scope_id === ownerId && !access?.owner_pause && access?.allow_auto !== false;
   }
 
+  // A retry changes the attempt within one generation. Clearing memory invalidates the entire generation.
   function runningJob(task: Task) {
     const job = jobs.getJob(task.id);
     if (job?.status !== JOB_STATUS.RUNNING || job.attempt !== task.attempt || job.type !== task.type) {
       return undefined;
     }
-    return task.conversation.bot_id === botId && job.conversation_id === task.conversation.id && job.generation === task.conversation.generation ? job : undefined;
+    const chat = task.conversation;
+    if (chat.bot_id !== botId || job.conversation_id !== chat.id || job.generation !== chat.generation) {
+      return undefined;
+    }
+    return job;
   }
 
   function canProcess(job: Job, chat: Conversation, now: number) {
@@ -189,12 +196,13 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
   function finish(id: string, now: number, fallback: "dead" | "cancelled" | "uncertain" = JOB_STATUS.CANCELLED, error: string | null = null) {
     run(database, "UPDATE outbox SET state='cancelled' WHERE job_id=? AND state='pending'", id);
     const changed = run(database, FINISH, fallback, error, now, id, id);
-    if (error && changed.changes) {
-      const job = jobs.getJob(id);
-      if (job && job.status !== JOB_STATUS.SENT) {
-        notifications.enqueue(job, conversations.conversation(job.conversation_id), error, now);
-        options.log?.(`job terminal code=${error}`);
-      }
+    if (!error || !changed.changes) {
+      return;
+    }
+    const job = jobs.getJob(id);
+    if (job && job.status !== JOB_STATUS.SENT) {
+      notifications.enqueue(job, conversations.conversation(job.conversation_id), error, now);
+      options.log?.(`job terminal code=${error}`);
     }
   }
 
@@ -215,18 +223,23 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
   function resumeOutput(job: Job, now: number) {
     const parts = jobs.getOutbox(job.id);
     const unknown = parts.find((part) => part.state === OUTBOX_STATE.SENDING || part.state === OUTBOX_STATE.UNCERTAIN);
-    if (unknown) {
-      run(database, "UPDATE outbox SET state='uncertain' WHERE job_id=? AND state='sending'", job.id);
-      finish(job.id, now, JOB_STATUS.UNCERTAIN, unknown.destination.reactionTo ? JOB_ERROR.REACTION_UNKNOWN : JOB_ERROR.UNKNOWN);
-    } else if (job.status === JOB_STATUS.SENDING) {
-      finish(job.id, now, JOB_STATUS.UNCERTAIN, JOB_ERROR.UNKNOWN);
-    } else if (parts.length && !parts.some((part) => part.state === OUTBOX_STATE.CANCELLED)) {
-      ready(job.id, RESULT.REPLY, now, Math.max(0, job.not_before - now));
-      if (!nextPart(job.id)) {
-        finish(job.id, now);
+    // Telegram may have accepted the request before the process lost its receipt.
+    if (unknown || job.status === JOB_STATUS.SENDING) {
+      if (unknown) {
+        run(database, "UPDATE outbox SET state='uncertain' WHERE job_id=? AND state='sending'", job.id);
       }
-    } else {
+      const error = unknown?.destination.reactionTo ? JOB_ERROR.REACTION_UNKNOWN : JOB_ERROR.UNKNOWN;
+      finish(job.id, now, JOB_STATUS.UNCERTAIN, error);
+      return;
+    }
+
+    if (!parts.length || parts.some((part) => part.state === OUTBOX_STATE.CANCELLED)) {
       finish(job.id, now, JOB_STATUS.DEAD, JOB_ERROR.RECOVERY);
+      return;
+    }
+    ready(job.id, RESULT.REPLY, now, Math.max(0, job.not_before - now));
+    if (parts.every((part) => part.state === OUTBOX_STATE.SENT)) {
+      finish(job.id, now);
     }
   }
 
@@ -249,7 +262,7 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
         finish(job.id, now);
       } else if (job.outcome || get(database, HAS_OUTPUT, job.id, job.id, job.id)) {
         resumeOutput(job, now);
-      } else if (!validGroup(job)) {
+      } else if (!readGroup(job, "recover")) {
         finish(job.id, now, JOB_STATUS.DEAD, JOB_ERROR.RECOVERY);
       } else {
         retry(job, now, JOB_ERROR.TIMEOUT);
@@ -258,27 +271,30 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
     });
   }
 
-  function validGroup(job: Job) {
+  function readGroup(job: Job, phase: "recover" | "reserve") {
     const members = all(database, MEMBERS, job.id, MAX_GROUP_SIZE);
-    if (job.type !== JOB_TYPE.TRANSCRIBE && job.attempt > 0) {
-      const messages = all(database, GROUP_MESSAGES, job.conversation_id, job.id, MAX_GROUP_SIZE + 1);
-      if (messages.length !== members.length + 1) {
-        return false;
+    if (members.length >= MAX_GROUP_SIZE) {
+      return undefined;
+    }
+    for (const member of members) {
+      if (member.conversation_id !== job.conversation_id || member.generation !== job.generation || member.type !== job.type) {
+        return undefined;
+      }
+      const validAttempt = Number(member.attempt) <= job.attempt;
+      if (member.status !== job.status || !validAttempt || member.outcome || member.has_output) {
+        return undefined;
       }
     }
-    return (
-      members.length < MAX_GROUP_SIZE &&
-      members.every(
-        (member) =>
-          member.conversation_id === job.conversation_id &&
-          member.type === job.type &&
-          member.status === job.status &&
-          member.generation === job.generation &&
-          Number(member.attempt) <= job.attempt &&
-          !member.outcome &&
-          !member.has_output,
-      )
-    );
+
+    if (job.type === JOB_TYPE.TRANSCRIBE || (phase === "recover" && job.attempt === 0)) {
+      return { rows: undefined };
+    }
+
+    const rows = all(database, GROUP_MESSAGES, job.conversation_id, job.id, MAX_GROUP_SIZE + 1);
+    if (job.attempt > 0 && rows.length !== members.length + 1) {
+      return undefined;
+    }
+    return { rows };
   }
 
   function reserve(now: number, busy: string[]) {
@@ -302,13 +318,14 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
         resumeOutput(job, now);
         return { skip: true };
       }
-      if (job.attempt >= MAX_ATTEMPTS || !validGroup(job)) {
+      const group = job.attempt < MAX_ATTEMPTS ? readGroup(job, "reserve") : undefined;
+      if (!group) {
         finish(job.id, now, JOB_STATUS.DEAD, JOB_ERROR.RECOVERY);
         return { skip: true };
       }
       let task: Task | undefined;
       try {
-        task = readTask(database, job, chat);
+        task = readTask(job, chat, group.rows);
       } catch (error) {
         if (!(error instanceof zod.ZodError)) {
           throw error;
@@ -345,14 +362,13 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
         return;
       }
       if (!result) {
-        if (error === JOB_ERROR.TIMEOUT || error === JOB_ERROR.UNAVAILABLE || error === JOB_ERROR.TEMPORARY) {
-          if (get(database, HAS_OUTPUT, job.id, job.id, job.id)) {
-            resumeOutput(job, now);
-          } else {
-            retry(job, now, error);
-          }
-        } else {
+        const retryable = error === JOB_ERROR.TIMEOUT || error === JOB_ERROR.UNAVAILABLE || error === JOB_ERROR.TEMPORARY;
+        if (!retryable) {
           finish(job.id, now, JOB_STATUS.DEAD, error);
+        } else if (get(database, HAS_OUTPUT, job.id, job.id, job.id)) {
+          resumeOutput(job, now);
+        } else {
+          retry(job, now, error);
         }
         return;
       }
@@ -390,12 +406,14 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
       if (outcome === RESULT.HANDOFF && task.type === JOB_TYPE.BUSINESS) {
         conversations.pauseBusiness(chat.id, now);
       }
-      if (result.intent && (task.type === JOB_TYPE.BUSINESS || task.type === JOB_TYPE.ORDINARY)) {
-        if (outcome === RESULT.REPLY) {
-          run(database, "UPDATE jobs SET payload=json_set(payload, '$.intent', ?) WHERE id=?", result.intent, job.id);
-        } else if (result.kind === RESULT.NONE) {
-          transition(chat, result.intent, now);
-        }
+      if (!result.intent || (task.type !== JOB_TYPE.BUSINESS && task.type !== JOB_TYPE.ORDINARY)) {
+        return;
+      }
+
+      if (outcome === RESULT.REPLY) {
+        run(database, "UPDATE jobs SET payload=json_set(payload, '$.intent', ?) WHERE id=?", result.intent, job.id);
+      } else if (result.kind === RESULT.NONE) {
+        transition(chat, result.intent, now);
       }
     });
   }
@@ -461,6 +479,41 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
     });
   }
 
+  function confirmDelivery(job: Job, chat: Conversation, part: Outbox, result: Extract<Delivery, { state: "confirmed" }>, now: number) {
+    const id = job.id;
+    const current = chat.generation === job.generation;
+    run(database, MARK_SENT, now, result.messageId, result.text ?? null, part.id);
+    // Keep late receipt metadata without repopulating a cleared conversation.
+    if (current && result.text) {
+      conversations.addMessage({
+        conversation_id: chat.id,
+        role: MESSAGE_ROLE.ASSISTANT,
+        source_message_id: result.messageId,
+        source_update_id: null,
+        content: result.text,
+        created_at: now,
+        turn_id: id,
+      });
+    }
+
+    const next = nextPart(id);
+    // Optional reactions cannot delay or undo a confirmed final text.
+    const finalText = !part.destination.reactionTo && (!next || next.destination.reactionTo);
+    if (current && (finalText || !next)) {
+      const decision = deliveryIntent.safeParse(job.payload);
+      if (decision.success && get(database, CONFIRMED_REPLY, id) && authorized(chat, now)) {
+        transition(chat, decision.data.intent, now);
+      }
+    }
+    if (!current || !next) {
+      finish(id, now);
+      return;
+    }
+    const textDelay = MIN_DELIVERY_DELAY_MS + next.content.length * DELIVERY_DELAY_PER_CHARACTER_MS;
+    const delay = next.destination.reactionTo ? 0 : Math.min(MAX_DELIVERY_DELAY_MS, textDelay);
+    ready(id, RESULT.REPLY, now, delay);
+  }
+
   function delivered(part: Outbox, result: Delivery, now: number) {
     atomic(database, () => {
       const id = part.job_id;
@@ -477,42 +530,12 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
       if (chat.bot_id !== botId || part.generation !== job.generation) {
         return;
       }
-      const current = chat.generation === job.generation;
-
       if (result.state === "confirmed") {
-        run(database, MARK_SENT, now, result.messageId, result.text ?? null, part.id);
-        if (current && result.text) {
-          conversations.addMessage({
-            conversation_id: chat.id,
-            role: MESSAGE_ROLE.ASSISTANT,
-            source_message_id: result.messageId,
-            source_update_id: null,
-            content: result.text,
-            created_at: now,
-            turn_id: id,
-          });
-        }
-
-        const next = nextPart(id);
-        // Optional reactions cannot delay or undo a confirmed final text.
-        const finalText = !part.destination.reactionTo && (!next || next.destination.reactionTo);
-        if (current && (finalText || !next)) {
-          const decision = deliveryIntent.safeParse(job.payload);
-          if (decision.success && get(database, CONFIRMED_REPLY, id) && authorized(chat, now)) {
-            transition(chat, decision.data.intent, now);
-          }
-        }
-        if (!current || !next) {
-          finish(id, now);
-          return;
-        }
-        const textDelay = MIN_DELIVERY_DELAY_MS + next.content.length * DELIVERY_DELAY_PER_CHARACTER_MS;
-        const delay = next.destination.reactionTo ? 0 : Math.min(MAX_DELIVERY_DELAY_MS, textDelay);
-        ready(id, RESULT.REPLY, now, delay);
+        confirmDelivery(job, chat, part, result, now);
         return;
       }
 
-      if (current && result.state === "refused" && result.retryMs && part.attempts === 0) {
+      if (chat.generation === job.generation && result.state === "refused" && result.retryMs && part.attempts === 0) {
         run(database, "UPDATE outbox SET state='pending' WHERE id=?", part.id);
         ready(id, RESULT.REPLY, now, result.retryMs);
         return;
@@ -546,7 +569,7 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
       if (!job) {
         return;
       }
-      if (job.attempt < MAX_ATTEMPTS && isCurrent(task, now) && !get(database, HAS_OUTPUT, job.id, job.id, job.id)) {
+      if (job.attempt < MAX_ATTEMPTS && canProcess(job, conversations.conversation(job.conversation_id), now) && !get(database, HAS_OUTPUT, job.id, job.id, job.id)) {
         run(database, RETRY, now, now, null, job.id, job.id);
       } else {
         finish(job.id, now);

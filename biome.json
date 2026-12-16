@@ -25,7 +25,8 @@
   },
   "javascript": {
     "formatter": {
-      "lineWidth": 200
+      "lineWidth": 200,
+      "expand": "never"
     }
   }
 }

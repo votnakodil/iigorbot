@@ -4,11 +4,7 @@ import type { NoticeResult, Notification } from "../storage/notifications.ts";
 import { DeliveryRefusal, type TelegramTransport } from "../telegram/api.ts";
 import { errorMessage } from "../telegram/messages.ts";
 
-const receipt = zod.object({
-  message_id: zod.int().positive(),
-  chat: zod.object({ id: zod.int().positive(), type: zod.literal("private") }),
-  business_connection_id: zod.undefined().optional(),
-});
+const receipt = zod.object({ message_id: zod.int().positive(), chat: zod.object({ id: zod.int().positive(), type: zod.literal("private") }), business_connection_id: zod.undefined().optional() });
 
 export async function notify(notice: Notification, transport: TelegramTransport, signal: AbortSignal): Promise<NoticeResult> {
   const { reason, count, target } = notice;

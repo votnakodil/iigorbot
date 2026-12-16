@@ -1,4 +1,4 @@
-import { JOB_ERROR, JOB_TYPE, PROCESSOR_TIMEOUT_MS } from "../constants.ts";
+import { JOB_ERROR, JOB_STATUS, JOB_TYPE, PROCESSOR_TIMEOUT_MS } from "../constants.ts";
 import type { AdminPolicy } from "../preferences.ts";
 import type { Outbox, Storage } from "../storage/index.ts";
 import type { Notification } from "../storage/notifications.ts";
@@ -11,6 +11,7 @@ import { type Processor, ProcessorFailure, type Processors, type Task, validateR
 const activeWorkers = new Set<string>();
 const DELIVERY_LIMIT = 4;
 const BATCH_LIMIT = 64;
+const MAX_TIMER_MS = 2_147_483_647;
 
 type Options = {
   storage: Storage;
@@ -28,8 +29,8 @@ type Options = {
 };
 
 export function startQueue(options: Options) {
-  const { storage, transport, processors, maxHeavyOperations, signal, now } = options;
-  if (activeWorkers.has(options.botId)) {
+  const { storage, transport, processors, maxHeavyOperations, signal, now, botId, processorTimeoutMs: timeout = PROCESSOR_TIMEOUT_MS, log = () => {} } = options;
+  if (activeWorkers.has(botId)) {
     throw new Error("Queue already active");
   }
   const types = Object.values(JOB_TYPE).filter((type) => typeof processors[type] === "function");
@@ -44,9 +45,7 @@ export function startQueue(options: Options) {
   let failed = false;
   let initializing = true;
   let released = false;
-  activeWorkers.add(options.botId);
-  const timeout = options.processorTimeoutMs ?? PROCESSOR_TIMEOUT_MS;
-  const log = options.log ?? (() => {});
+  activeWorkers.add(botId);
 
   function cancel() {
     stopped = true;
@@ -93,21 +92,25 @@ export function startQueue(options: Options) {
     let failure: string = JOB_ERROR.PROCESSOR;
     let timedOut = false;
     const expires = now() + timeout;
+
     function expire() {
-      if (!abort.aborted) {
-        timedOut = true;
-        controller.abort();
-        log("processor timeout");
-        try {
-          queue.markTimeout(task);
-        } catch {
-          fail();
-        }
+      if (abort.aborted) {
+        return;
+      }
+      timedOut = true;
+      controller.abort();
+      log("processor timeout");
+      try {
+        queue.markTimeout(task);
+      } catch {
+        fail();
       }
     }
+
     const deadline = setTimeout(expire, timeout);
 
     try {
+      // Abort is cooperative. Keep the slot until the processor actually returns.
       const output = await processor(structuredClone(task), abort);
       if (!abort.aborted && now() < expires) {
         failure = JOB_ERROR.OUTPUT;
@@ -127,14 +130,16 @@ export function startQueue(options: Options) {
     if (failed) {
       return;
     }
-    // The active slot stays occupied until the processor actually settles.
-    if (shutdown.signal.aborted && !timedOut) {
+    if (timedOut) {
+      queue.complete(task, undefined, now(), false, JOB_ERROR.TIMEOUT);
+    } else if (shutdown.signal.aborted) {
       queue.interrupt(task, now());
     } else {
-      queue.complete(task, timedOut ? undefined : result, now(), abort.aborted && !timedOut, timedOut ? JOB_ERROR.TIMEOUT : failure);
+      queue.complete(task, result, now(), abort.aborted, failure);
     }
   }
 
+  // Reservations are committed before network I/O so SQLite never waits for Telegram.
   async function deliver(part: Outbox) {
     const delivery = await dispatch(part, transport, shutdown.signal);
     if (!failed) {
@@ -149,6 +154,74 @@ export function startQueue(options: Options) {
     }
     queue.notifications.settle(notice.batch, state, now());
     log(`notification state=${state} count=${notice.count}`);
+  }
+
+  function scheduleBatch(initial: boolean) {
+    const counts = { queued: 0, cancelled: 0, uncertain: 0, other: 0 };
+    for (let count = 0; count < BATCH_LIMIT && !stopped; count++) {
+      const busy = [...active.keys()];
+      const recovery = queue.recover(now(), busy);
+      if (recovery.skip) {
+        const { status } = recovery;
+        if (status === JOB_STATUS.QUEUED || status === JOB_STATUS.CANCELLED || status === JOB_STATUS.UNCERTAIN) {
+          counts[status]++;
+        } else {
+          counts.other++;
+        }
+        continue;
+      }
+
+      let next = recovery.at ?? Infinity;
+      const activeDeliveries = active.size - processing.size;
+      if (activeDeliveries < DELIVERY_LIMIT) {
+        const pending = queue.notifications.take(now(), busy);
+        if (pending.skip) {
+          log("notification cancelled");
+          continue;
+        }
+        if (pending.notice) {
+          track(pending.chatId, sendNotice(pending.notice));
+          continue;
+        }
+
+        const output = queue.takePart(now(), busy);
+        if (output.skip) {
+          continue;
+        }
+        if (output.part) {
+          track(output.chatId, deliver(output.part));
+          continue;
+        }
+        next = Math.min(next, pending.at ?? Infinity, output.at ?? Infinity);
+      }
+
+      if (processing.size < maxHeavyOperations && types.length) {
+        const work = queue.reserve(now(), busy);
+        if (work.skip) {
+          continue;
+        }
+        if (work.task) {
+          const processor = processors[work.task.type];
+          if (!processor) {
+            throw new Error("Missing processor");
+          }
+          track(work.task.conversation.id, processTask(work.task, processor));
+          continue;
+        }
+        next = Math.min(next, work.at ?? Infinity);
+      }
+
+      if (initial || Object.values(counts).some(Boolean)) {
+        log(`recovery complete ${JSON.stringify(counts)}`);
+      }
+      if (next !== Infinity) {
+        const delay = Math.max(1, Math.min(MAX_TIMER_MS, next - now()));
+        timer = setTimeout(wake, delay);
+      }
+      return;
+    }
+    log(`recovery batch ${JSON.stringify(counts)}`);
+    wake();
   }
 
   function pump() {
@@ -167,74 +240,7 @@ export function startQueue(options: Options) {
         }
       }
 
-      const counts = { queued: 0, cancelled: 0, uncertain: 0, other: 0 };
-      for (let count = 0; count < BATCH_LIMIT && !stopped; count++) {
-        const busy = [...active.keys()];
-        const recovery = queue.recover(now(), busy);
-        if (recovery.skip) {
-          const status = recovery.status;
-          if (status === "queued" || status === "cancelled" || status === "uncertain") {
-            counts[status]++;
-          } else {
-            counts.other++;
-          }
-          continue;
-        }
-        let next = recovery.at;
-        if (active.size - processing.size < DELIVERY_LIMIT) {
-          const pending = queue.notifications.take(now(), busy);
-          if (pending.skip) {
-            log("notification cancelled");
-            continue;
-          }
-          if (pending.notice) {
-            track(pending.chatId, sendNotice(pending.notice));
-            continue;
-          }
-          if (pending.at !== undefined) {
-            next = Math.min(next ?? Infinity, pending.at);
-          }
-          const output = queue.takePart(now(), busy);
-          if (output.skip) {
-            continue;
-          }
-          if (output.part) {
-            track(output.chatId, deliver(output.part));
-            continue;
-          }
-          if (output.at !== undefined) {
-            next = Math.min(next ?? Infinity, output.at);
-          }
-        }
-
-        if (processing.size < maxHeavyOperations && types.length) {
-          const work = queue.reserve(now(), busy);
-          if (work.skip) {
-            continue;
-          }
-          if (work.task) {
-            const processor = processors[work.task.type];
-            if (!processor) {
-              throw new Error("Missing processor");
-            }
-            track(work.task.conversation.id, processTask(work.task, processor));
-            continue;
-          }
-          if (work.at !== undefined) {
-            next = Math.min(next ?? Infinity, work.at);
-          }
-        }
-
-        if (initial || Object.values(counts).some(Boolean)) {
-          log(`recovery complete ${JSON.stringify(counts)}`);
-        }
-        if (next !== undefined) {
-          timer = setTimeout(wake, Math.max(1, Math.min(2_147_483_647, next - now())));
-        }
-        return;
-      }
-      log(`recovery batch ${JSON.stringify(counts)}`);
-      wake();
+      scheduleBatch(initial);
     } catch {
       fail();
     }
@@ -253,7 +259,7 @@ export function startQueue(options: Options) {
     await Promise.allSettled(active.values());
     if (!released) {
       released = true;
-      activeWorkers.delete(options.botId);
+      activeWorkers.delete(botId);
     }
   }
 

@@ -15,7 +15,8 @@ import { createTelegramTransport, DeliveryRefusal, type TelegramTransport } from
 import { normalizeBatch } from "../../src/telegram/normalize.ts";
 import { validEnvironment } from "../config-fixture.ts";
 
-const base = 1700000000000;
+const base = 1_700_000_000_000;
+const DELIVERY_TIME = base + 1000;
 const owner = { id: 100, is_bot: false };
 const ordinary = { bot_id: "42", mode: "ordinary", scope_id: "100", connection_id: "" } as const;
 const policy = { ...DEFAULT_POLICY, reactionProbability: 1 };
@@ -273,19 +274,13 @@ test.each(["uncertain", "refused", "cancelled"] as const)("stops after partial d
   incoming(1);
   const task = reserve();
   const queue = prepare(task, ["one", "two", "three"]);
-  const first = queue.takePart(base + 1000, []).part;
-  if (!first) {
-    throw new Error("missing first");
-  }
+  const first = take(DELIVERY_TIME, queue);
   expect(queue.takePart(base + 1000, []).part).toBeUndefined();
   queue.delivered(first, { state: "confirmed", messageId: "10", text: "one" }, base + 1000);
   restart();
   const restored = storage.queue(options);
   expect(restored.takePart(base + 1200, []).part).toBeUndefined();
-  const second = restored.takePart(base + 1500, []).part;
-  if (!second) {
-    throw new Error("missing second");
-  }
+  const second = take(base + 1500, restored);
   restored.delivered(second, { state }, base + 1500);
   restart();
   expect(storage.queue(options).takePart(base + 5000, []).part).toBeUndefined();
@@ -297,20 +292,14 @@ test("429 waits for retry_after once, with safe refusal and network uncertainty"
   incoming(1);
   const task = reserve();
   const queue = prepare(task);
-  const part = queue.takePart(base + 1000, []).part;
-  if (!part) {
-    throw new Error("missing part");
-  }
+  const part = take(DELIVERY_TIME, queue);
   const fake = vi.fn(async () => Response.json({ ok: false, error_code: 429, parameters: { retry_after: 2 }, description: "hidden" }));
   const transport = createTelegramTransport(validEnvironment.TELEGRAM_BOT_TOKEN, fake);
   const result = await dispatch(part, transport, signal);
   expect(result).toEqual({ state: "refused", retryMs: 2000 });
   queue.delivered(part, result, base + 1000);
   expect(queue.takePart(base + 2999, [])).toEqual({ at: base + 3000 });
-  const retry = queue.takePart(base + 3000, []).part;
-  if (!retry) {
-    throw new Error("missing retry");
-  }
+  const retry = take(base + 3000, queue);
   queue.delivered(retry, result, base + 3000);
   expect(storage.getJob(task.id)?.status).toBe("dead");
   expect(storage.getOutbox(task.id)[0]?.attempts).toBe(2);
@@ -397,10 +386,7 @@ test("business send uses the connection and records the actual prefixed response
   const task = reserve();
   expect(() => validateResult(task, { kind: "reply", reactions: [{ messageId: "2", emoji: "👍" }] })).toThrow();
   const queue = prepare(task, ["ok"]);
-  const part = queue.takePart(base + 1000, []).part;
-  if (!part) {
-    throw new Error("missing");
-  }
+  const part = take(DELIVERY_TIME, queue);
   const calls: unknown[] = [];
   const transport = createTelegramTransport(validEnvironment.TELEGRAM_BOT_TOKEN, async (_, init) => {
     const body = JSON.parse((init as { body: string }).body);
@@ -417,10 +403,7 @@ test.each(["manual", "rights", "delete", "pause", "deny", "expire", "generation"
   const id = chat(identity);
   const task = reserve();
   const queue = prepare(task);
-  const first = queue.takePart(base + 1000, []).part;
-  if (!first) {
-    throw new Error("missing");
-  }
+  const first = take(DELIVERY_TIME, queue);
   queue.delivered(first, { state: "confirmed", messageId: "10", text: "one" }, base + 1000);
   if (mode === "manual") {
     commit([businessMessage(200, "biz", owner)]);
@@ -472,10 +455,7 @@ test("sending is not reclaimed after restart or a failed delivery commit", () =>
   incoming(1);
   const task = reserve();
   const queue = prepare(task);
-  const part = queue.takePart(base + 1000, []).part;
-  if (!part) {
-    throw new Error("missing");
-  }
+  const part = take(DELIVERY_TIME, queue);
   expect(() => queue.delivered(part, { state: "confirmed", messageId: "1", text: "sent" }, base + 1000)).toThrow("UNIQUE");
   restart();
   expect(storage.getOutbox(task.id)[0]?.state).toBe("sending");
@@ -609,10 +589,7 @@ test("invalid or mismatched destinations cannot fall back to another transport",
   incoming(1);
   const task = reserve();
   const queue = prepare(task);
-  const part = queue.takePart(base + 1000, []).part;
-  if (!part) {
-    throw new Error("missing part");
-  }
+  const part = take(DELIVERY_TIME, queue);
   const sendMessage = vi.fn(async () => ({ message_id: 19, chat: { id: 500 }, text: "elsewhere" }));
   const transport = { ...idle, sendMessage };
   expect(await dispatch(part, transport, signal)).toEqual({ state: "uncertain" });
@@ -630,10 +607,7 @@ test.each([
 ])("handles Telegram %i with retry_after %i without unsafe scheduling", async (code, seconds) => {
   incoming(1);
   const task = reserve();
-  const part = prepare(task).takePart(base + 1000, []).part;
-  if (!part) {
-    throw new Error("missing part");
-  }
+  const part = take(base + 1000, prepare(task));
   const transport = createTelegramTransport(validEnvironment.TELEGRAM_BOT_TOKEN, async () =>
     Response.json({ ok: false, error_code: code, parameters: { retry_after: seconds }, description: "private" }),
   );
@@ -644,10 +618,7 @@ test("network abort after calling Telegram preserves uncertainty", async () => {
   incoming(1);
   const task = reserve();
   const queue = prepare(task);
-  const part = queue.takePart(base + 1000, []).part;
-  if (!part) {
-    throw new Error("missing part");
-  }
+  const part = take(DELIVERY_TIME, queue);
   const controller = new AbortController();
   const sendMessage = async () => {
     controller.abort();
@@ -663,10 +634,7 @@ test("clearing memory during the API request cannot restore private content", ()
   incoming(1);
   const task = reserve();
   const queue = prepare(task);
-  const part = queue.takePart(base + 1000, []).part;
-  if (!part) {
-    throw new Error("missing part");
-  }
+  const part = take(DELIVERY_TIME, queue);
   storage.clearHistory(chat());
   queue.delivered(part, { state: "confirmed", messageId: "50", text: "late" }, base + 1000);
   expect(storage.history(chat())).toEqual([]);
@@ -706,11 +674,10 @@ test("worker storage errors abort polling and report only a safe code", async ()
   expect(error.mock.calls).toEqual([["Telegram gateway: queue storage failure"]]);
 });
 
-const DELIVERY_TIME = base + 1000;
 const CONFIRMED = { state: "confirmed", messageId: "91", text: "delivered" } as const;
 
-function take(at = DELIVERY_TIME) {
-  const part = storage.queue(options).takePart(at, []).part;
+function take(at = DELIVERY_TIME, queue = storage.queue(options)) {
+  const part = queue.takePart(at, []).part;
   if (!part) {
     throw new Error("Expected pending delivery");
   }
@@ -973,17 +940,11 @@ test.each(["confirmed", "uncertain", "refused"] as const)("deferred close across
   storage.queue(options).complete(task, output, base + 1000);
   restart();
   const queue = storage.queue(options);
-  const first = queue.takePart(base + 1000, []).part;
-  if (!first) {
-    throw new Error("missing first");
-  }
+  const first = take(DELIVERY_TIME, queue);
   queue.delivered(first, { state: "confirmed", messageId: "22", text: "one" }, base + 1000);
   expect(storage.getConversation(identity)?.state).toBe("active");
   commit([peerText("Next question")]);
-  const second = queue.takePart(base + 2000, []).part;
-  if (!second) {
-    throw new Error("missing second");
-  }
+  const second = take(base + 2000, queue);
   queue.delivered(second, { state, messageId: "23", text: "two" }, base + 2000);
   expect(storage.getConversation(identity)?.state).toBe(state === "confirmed" ? "closed" : "active");
   expect(storage.getOutbox(task.id)[0]?.state).toBe("sent");
@@ -1389,9 +1350,17 @@ test.each([true, false])("reaction-only intent requires all receipts, missing fi
   expect(storage.getConversation(ordinary)?.state).toBe(missing ? "active" : "closed");
 });
 
+function chooseInlineResult() {
+  const [query] = commit([{ update_id: ++sequence, inline_query: { id: "q", from: owner, query: "query" } }]);
+  if (query?.effect?.kind !== "inline_query") {
+    throw new Error("missing query");
+  }
+  commit([{ update_id: ++sequence, chosen_inline_result: { from: owner, result_id: query.effect.resultId, inline_message_id: "target", query: "query" } }]);
+}
+
 function notices() {
-  using db = new Database(path);
-  return db.prepare("SELECT reason,state,attempts,batch FROM notifications ORDER BY rowid").all();
+  using database = new Database(path);
+  return database.prepare("SELECT reason,state,attempts,batch FROM notifications ORDER BY rowid").all();
 }
 
 const adminReceipt = { message_id: 99, chat: { id: 100, type: "private" } };
@@ -1564,8 +1533,8 @@ test("a saved result wins over an expired lease even without a processor", async
   incoming(1);
   const task = reserve();
   prepare(task, ["saved"]);
-  using db = new Database(path);
-  db.exec("UPDATE jobs SET status='running',lease_until=1");
+  using database = new Database(path);
+  database.exec("UPDATE jobs SET status='running',lease_until=1");
   restart();
   const sendMessage = vi.fn(async () => ({ message_id: 33, chat: { id: 100 }, text: "saved" }));
   worker = startQueue({ ...options, storage, transport: { ...idle, sendMessage }, processors: {}, maxHeavyOperations: 1, signal, now: Date.now, onError: vi.fn() });
@@ -1577,8 +1546,8 @@ test("a saved result wins over an expired lease even without a processor", async
 test("failure and notification roll back together", () => {
   incoming(1);
   const task = reserve();
-  using db = new Database(path);
-  db.exec("CREATE TRIGGER fail_notice BEFORE INSERT ON notifications BEGIN SELECT RAISE(ABORT,'rollback'); END");
+  using database = new Database(path);
+  database.exec("CREATE TRIGGER fail_notice BEFORE INSERT ON notifications BEGIN SELECT RAISE(ABORT,'rollback'); END");
   expect(() => storage.queue(options).complete(task, undefined, DELIVERY_TIME)).toThrow("rollback");
   expect(storage.getJob(task.id)?.status).toBe("running");
   expect(notices()).toEqual([]);
@@ -1633,11 +1602,7 @@ test("administrative rate survives restart, groups errors and does not throttle 
 });
 
 test.each([true, false])("invalid inline output edits only intact correlation, cleared=%s", async (clear) => {
-  const [query] = commit([{ update_id: ++sequence, inline_query: { id: "q", from: owner, query: "query" } }]);
-  if (query?.effect?.kind !== "inline_query") {
-    throw new Error("missing query");
-  }
-  commit([{ update_id: ++sequence, chosen_inline_result: { from: owner, result_id: query.effect.resultId, inline_message_id: "target", query: "query" } }]);
+  chooseInlineResult();
   const task = reserve();
   storage.queue(options).complete(task, undefined, DELIVERY_TIME, false, JOB_ERROR.OUTPUT);
   if (clear) {
@@ -1744,18 +1709,18 @@ test("an expired lease without an attached processor parks once without a timer 
 test.each(["generation", "exhausted", "member", "claim", "missing input"])("expired group checks %s before retry", (reason) => {
   commit([message(1), message(2)]);
   const task = reserve();
-  using db = new Database(path);
+  using database = new Database(path);
   if (reason === "generation") {
-    db.exec("UPDATE conversations SET generation=generation+1");
+    database.exec("UPDATE conversations SET generation=generation+1");
   }
   if (reason === "exhausted") {
-    db.exec("UPDATE jobs SET attempt=3");
+    database.exec("UPDATE jobs SET attempt=3");
   }
   if (reason === "member") {
-    db.exec("UPDATE jobs SET attempt=2 WHERE leader_id IS NOT NULL");
+    database.exec("UPDATE jobs SET attempt=2 WHERE leader_id IS NOT NULL");
   }
   if (reason === "missing input") {
-    db.exec("DELETE FROM messages WHERE source_message_id='2'");
+    database.exec("DELETE FROM messages WHERE source_message_id='2'");
   }
   if (reason === "claim") {
     expect(storage.reactionDecision(ordinary, "2", 0, 1)).toBe(true);
@@ -1798,9 +1763,9 @@ test.each(["pending", "sent", "sending"] as const)("queued job with preexisting 
   incoming(1);
   const task = reserve();
   const queue = prepare(task, ["saved"]);
-  using db = new Database(path);
-  db.exec("UPDATE jobs SET status='queued'");
-  db.prepare("UPDATE outbox SET state=?,sent_at=?").run(state, state === "sent" ? DELIVERY_TIME : null);
+  using database = new Database(path);
+  database.exec("UPDATE jobs SET status='queued'");
+  database.prepare("UPDATE outbox SET state=?,sent_at=?").run(state, state === "sent" ? DELIVERY_TIME : null);
   expect(queue.reserve(DELIVERY_TIME, [])).toEqual({ skip: true });
   const expected = { pending: "ready", sent: "sent", sending: "uncertain" };
   expect(storage.getJob(task.id)?.status).toBe(expected[state]);
@@ -1828,19 +1793,15 @@ test("a private warning is never directed to an invalid numeric owner", () => {
   incoming(1);
   const task = reserve();
   storage.queue(options).complete(task, undefined, DELIVERY_TIME);
-  using db = new Database(path);
-  db.exec("UPDATE notifications SET owner_id='-1'");
+  using database = new Database(path);
+  database.exec("UPDATE notifications SET owner_id='-1'");
   const queue = storage.queue({ ...options, ownerId: "-1" });
   expect(queue.notifications.take(DELIVERY_TIME, [])).toEqual({ skip: true });
   expect(notices()).toMatchObject([{ state: "cancelled", attempts: 0 }]);
 });
 
 test("a permanently refused service edit has no sendMessage fallback", async () => {
-  const [query] = commit([{ update_id: ++sequence, inline_query: { id: "q", from: owner, query: "query" } }]);
-  if (query?.effect?.kind !== "inline_query") {
-    throw new Error("missing query");
-  }
-  commit([{ update_id: ++sequence, chosen_inline_result: { from: owner, result_id: query.effect.resultId, inline_message_id: "target", query: "query" } }]);
+  chooseInlineResult();
   const editInlineMessage = vi.fn(async () => {
     throw new DeliveryRefusal();
   });
@@ -1864,8 +1825,8 @@ test("a failed timeout write stops the worker and waits for the handler", async 
   incoming(1);
   const gate = Promise.withResolvers<void>();
   const onError = vi.fn();
-  using db = new Database(path);
-  db.exec("CREATE TRIGGER timeout_failure BEFORE UPDATE OF error_code ON jobs WHEN NEW.error_code='timeout' BEGIN SELECT RAISE(ABORT,'private'); END");
+  using database = new Database(path);
+  database.exec("CREATE TRIGGER timeout_failure BEFORE UPDATE OF error_code ON jobs WHEN NEW.error_code='timeout' BEGIN SELECT RAISE(ABORT,'private'); END");
   const processor: Processor = async () => {
     await gate.promise;
     return { kind: "none" };
@@ -1883,8 +1844,8 @@ test("recovery cancels an invalid notification destination", async () => {
   incoming(1);
   const task = reserve();
   storage.queue(options).complete(task, undefined, DELIVERY_TIME);
-  using db = new Database(path);
-  db.exec("UPDATE notifications SET owner_id='-1'");
+  using database = new Database(path);
+  database.exec("UPDATE notifications SET owner_id='-1'");
   const log = vi.fn();
   worker = startQueue({ ...options, ownerId: "-1", storage, transport: idle, processors: {}, maxHeavyOperations: 1, signal, now: Date.now, log, onError: vi.fn() });
   await vi.advanceTimersByTimeAsync(1100);
@@ -1900,8 +1861,8 @@ test("more than 64 expired leases yield to the scheduler without spinning", asyn
   const log = vi.fn();
   worker = startQueue({ ...options, storage, transport: idle, processors: {}, maxHeavyOperations: 1, signal, now: Date.now, log, onError: vi.fn() });
   await vi.advanceTimersByTimeAsync(305000);
-  using db = new Database(path);
-  expect(db.prepare("SELECT COUNT(*) AS count FROM jobs WHERE status='queued' AND attempt=1").get()?.count).toBe(65);
+  using database = new Database(path);
+  expect(database.prepare("SELECT COUNT(*) AS count FROM jobs WHERE status='queued' AND attempt=1").get()?.count).toBe(65);
   expect(log).toHaveBeenCalledWith(expect.stringContaining("recovery batch"));
   expect(vi.getTimerCount()).toBe(0);
 });
@@ -1922,9 +1883,59 @@ test("a missing sender leaves an interrupted reservation uncertain", () => {
   const task = reserve();
   prepare(task, ["one"]);
   take();
-  using db = new Database(path);
-  db.exec("DELETE FROM outbox");
+  using database = new Database(path);
+  database.exec("DELETE FROM outbox");
   restart();
   expect(storage.queue(options).recover(DELIVERY_TIME, []).status).toBe("uncertain");
   expect(notices()).toMatchObject([{ reason: "unknown" }]);
+});
+
+test("retry rejects a group containing a member from a different generation", () => {
+  commit([message(1), message(2)]);
+  const task = reserve();
+  const queue = storage.queue(options);
+  queue.complete(task, undefined, DELIVERY_TIME, false, JOB_ERROR.TEMPORARY);
+  using database = new Database(path);
+  database.exec("UPDATE jobs SET generation=generation+1 WHERE leader_id IS NOT NULL");
+  expect(queue.reserve(DELIVERY_TIME + 2000, [])).toEqual({ skip: true });
+  expect(storage.getJob(task.id)).toMatchObject({ status: "dead", error_code: "recovery_failed", attempt: 1 });
+  expect(storage.getOutbox(task.id)).toEqual([]);
+});
+
+test("an old receipt cannot replace an active retry or change the committed reply", () => {
+  incoming(1);
+  const task = reserve();
+  const queue = prepare(task, ["one"]);
+  const first = take();
+  queue.delivered(first, { state: "refused", retryMs: 1000 }, DELIVERY_TIME);
+  const retry = take(DELIVERY_TIME + 1000);
+  queue.delivered(first, CONFIRMED, DELIVERY_TIME + 1001);
+  expect(storage.getJob(task.id)?.status).toBe("sending");
+  queue.delivered(retry, CONFIRMED, DELIVERY_TIME + 1002);
+  queue.delivered(retry, { state: "uncertain" }, DELIVERY_TIME + 1003);
+  expect(storage.getOutbox(task.id)).toMatchObject([{ state: "sent", attempts: 2, sent_at: DELIVERY_TIME + 1002 }]);
+  expect(storage.history(chat())).toHaveLength(2);
+  expect(notices()).toEqual([]);
+});
+
+test("direct failure waits for its own chat and keeps priority over a pending admin event", () => {
+  business();
+  const queue = storage.queue(options);
+  queue.complete(reserve(), undefined, DELIVERY_TIME);
+  incoming(1, 2000);
+  queue.complete(reserve(3000), undefined, base + 3000);
+  expect(queue.notifications.take(base + 3000, [chat()])).toEqual({});
+  expect(queue.notifications.take(base + 3000, []).notice?.reason).toBe("request");
+  expect(queue.notifications.take(base + 3000, []).notice?.reason).toBe("business");
+});
+
+test("reconciles an uncertain part of a ready reply without dispatching its tail", () => {
+  incoming(1);
+  const task = reserve();
+  const queue = prepare(task);
+  using database = new Database(path);
+  database.exec("UPDATE outbox SET state='uncertain' WHERE part=1");
+  expect(queue.takePart(DELIVERY_TIME, [])).toEqual({ skip: true });
+  expect(storage.getOutbox(task.id).map((part) => part.state)).toEqual(["uncertain", "cancelled"]);
+  expect(storage.getJob(task.id)?.status).toBe("uncertain");
 });

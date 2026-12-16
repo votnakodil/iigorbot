@@ -1,7 +1,7 @@
 import { AbortController as GrammyAbortController } from "abort-controller";
 import { Api, GrammyError, HttpError } from "grammy";
 import type { InlineKeyboardMarkup, InlineQueryResultArticle, ReactionTypeEmoji, Update } from "grammy/types";
-import { CONVERSATION_MODE, SECOND_MS } from "../constants.ts";
+import { CONVERSATION_MODE, POSITIVE_ID, SECOND_MS } from "../constants.ts";
 import { MESSAGE } from "./messages.ts";
 
 const API_TIMEOUT_SECONDS = 40;
@@ -12,21 +12,11 @@ const INITIAL_RETRY_DELAY_MS = 500;
 const RATE_LIMIT = 429;
 const UNCERTAIN_OUTCOME = "outbound operation failed or uncertain";
 
-export type PollingRequest = {
-  offset?: number;
-  timeout: number;
-  limit: number;
-  allowed_updates: Exclude<keyof Update, "update_id">[];
-};
+export type PollingRequest = { offset?: number; timeout: number; limit: number; allowed_updates: Exclude<keyof Update, "update_id">[] };
 export type TextDestination = { mode: typeof CONVERSATION_MODE.ORDINARY; chatId: string } | { mode: typeof CONVERSATION_MODE.BUSINESS; chatId: string; connectionId: string };
 export type ReactionDestination =
   | { mode: typeof CONVERSATION_MODE.ORDINARY; chatId: string; messageId: string }
-  | {
-      mode: typeof CONVERSATION_MODE.BUSINESS;
-      chatId: string;
-      messageId: string;
-      connectionId: string;
-    }
+  | { mode: typeof CONVERSATION_MODE.BUSINESS; chatId: string; messageId: string; connectionId: string }
   | { mode: typeof CONVERSATION_MODE.INLINE; inlineId: string };
 export interface ResponseTransport {
   getBusinessConnection(id: string, signal: AbortSignal): Promise<unknown>;
@@ -57,15 +47,11 @@ async function withSignal<T>(signal: AbortSignal, action: (signal: GrammyAbortCo
 }
 
 export function validChatId(chatId: string) {
-  return /^[1-9]\d*$/.test(chatId) && Number.isSafeInteger(Number(chatId));
+  return POSITIVE_ID.test(chatId) && Number.isSafeInteger(Number(chatId));
 }
 
 export function createTelegramTransport(token: string, fetchOverride?: (url: string | URL, options: unknown) => Promise<Response>): TelegramTransport & ResponseTransport {
-  const api = new Api(token, {
-    timeoutSeconds: API_TIMEOUT_SECONDS,
-    sensitiveLogs: false,
-    ...(fetchOverride ? { fetch: fetchOverride } : {}),
-  });
+  const api = new Api(token, { timeoutSeconds: API_TIMEOUT_SECONDS, sensitiveLogs: false, ...(fetchOverride ? { fetch: fetchOverride } : {}) });
   return {
     sendAdminMessage: (chatId, text, keyboard, signal) =>
       outbound(signal, (inner) => {
@@ -134,7 +120,7 @@ export function createTelegramTransport(token: string, fetchOverride?: (url: str
         return false;
       }
       const id = Number(destination.messageId);
-      if (!/^[1-9]\d*$/.test(destination.chatId) || !Number.isSafeInteger(id) || id <= 0 || String(id) !== destination.messageId) {
+      if (!POSITIVE_ID.test(destination.chatId) || !Number.isSafeInteger(id) || id <= 0 || String(id) !== destination.messageId) {
         return false;
       }
       try {
@@ -253,7 +239,8 @@ export class DeliveryRefusal extends TelegramFailure {
 
   constructor(retryMs?: number) {
     super("outbound operation refused");
-    this.retryMs = retryMs && Number.isSafeInteger(retryMs) && retryMs > 0 && retryMs <= MAX_RETRY_AFTER_SECONDS * SECOND_MS ? retryMs : undefined;
+    const valid = retryMs !== undefined && Number.isSafeInteger(retryMs) && retryMs > 0 && retryMs <= MAX_RETRY_AFTER_SECONDS * SECOND_MS;
+    this.retryMs = valid ? retryMs : undefined;
   }
 }
 
@@ -292,7 +279,7 @@ export async function request<T>(action: () => Promise<T>, signal: AbortSignal, 
       }
       const errorCode = error instanceof GrammyError ? error.error_code : undefined;
       const code = errorCode !== undefined && Number.isInteger(errorCode) && errorCode >= 100 && errorCode <= 599 ? errorCode : undefined;
-      const temporary = error instanceof HttpError || code === RATE_LIMIT || (code !== undefined && code >= 500 && code <= 599);
+      const temporary = error instanceof HttpError || code === RATE_LIMIT || (code !== undefined && code >= 500);
       if (!temporary || retry >= MAX_RETRIES) {
         throw new TelegramFailure(failureReason(code));
       }
@@ -302,7 +289,8 @@ export async function request<T>(action: () => Promise<T>, signal: AbortSignal, 
         throw new TelegramFailure("invalid or excessive retry_after");
       }
 
-      const delay = Math.min(MAX_RETRY_DELAY_MS, INITIAL_RETRY_DELAY_MS * 2 ** retry) * (0.5 + Math.random() * 0.5);
+      const backoff = Math.min(MAX_RETRY_DELAY_MS, INITIAL_RETRY_DELAY_MS * 2 ** retry);
+      const delay = backoff * (0.5 + Math.random() * 0.5);
       log(`telegram retry code=${code ?? "network"} attempt=${retry + 1}`);
       await wait(Math.max(delay, (retryAfter ?? 0) * SECOND_MS), signal);
     }

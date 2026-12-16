@@ -43,65 +43,29 @@ function commit(updates: unknown[], time = now) {
 }
 
 function identity(scope = "200", connection = "biz"): ConversationIdentity {
-  return {
-    bot_id: "42",
-    mode: "business",
-    connection_id: connection,
-    scope_id: scope,
-  };
+  return { bot_id: "42", mode: "business", connection_id: connection, scope_id: scope };
 }
 
 function allow(scope = "200", connection = "biz") {
   const chat = storage.createConversation(identity(scope, connection), now);
-  storage.saveSettings({
-    conversation_id: chat.id,
-    allow_auto: true,
-    owner_pause: false,
-    style: {},
-    retention: {},
-    tool_policy: { tavily: false, wikipedia: false, deepl: false },
-  });
+  storage.saveSettings({ conversation_id: chat.id, allow_auto: true, owner_pause: false, style: {}, retention: {}, tool_policy: { tavily: false, wikipedia: false, deepl: false } });
   return chat.id;
 }
 
 function connection(update_id: number, enabled = true, can_reply?: boolean, user = owner, id = "biz") {
-  return {
-    update_id,
-    business_connection: {
-      id,
-      user,
-      is_enabled: enabled,
-      rights: can_reply === undefined ? {} : { can_reply },
-    },
-  };
+  return { update_id, business_connection: { id, user, is_enabled: enabled, rights: can_reply === undefined ? {} : { can_reply } } };
 }
 
 function businessUpdate(update_id: number, message_id: number, from = peer, text = "hi", id = "biz", chatId = 200, kind = "business_message") {
-  return {
-    update_id,
-    [kind]: {
-      message_id,
-      business_connection_id: id,
-      chat: { id: chatId, type: "private" },
-      from,
-      text,
-      date: now / 1000,
-    },
-  };
+  return { update_id, [kind]: { message_id, business_connection_id: id, chat: { id: chatId, type: "private" }, from, text, date: now / 1000 } };
 }
 
 function query(update_id: number, text = "<query>", from = owner) {
-  return {
-    update_id,
-    inline_query: { id: `query-${update_id}`, from, query: text },
-  };
+  return { update_id, inline_query: { id: `query-${update_id}`, from, query: text } };
 }
 
 function chosen(update_id: number, result_id: string, inline_message_id: string, from = owner, text = "<query>") {
-  return {
-    update_id,
-    chosen_inline_result: { result_id, inline_message_id, from, query: text },
-  };
+  return { update_id, chosen_inline_result: { result_id, inline_message_id, from, query: text } };
 }
 
 test("business fails closed; owner rights and explicit settings required; ordered revocation cancels work", () => {
@@ -151,16 +115,7 @@ test("manual, edit, delete, duplicates and distinct Business connections", () =>
   commit([businessUpdate(7, 1, peer, "edited", "biz", 200, "edited_business_message")]);
   expect(storage.history(firstDialogId)[0]?.content).toBe("edited");
 
-  commit([
-    {
-      update_id: 8,
-      deleted_business_messages: {
-        business_connection_id: "biz",
-        chat: { id: 200, type: "private" },
-        message_ids: [1, 999],
-      },
-    },
-  ]);
+  commit([{ update_id: 8, deleted_business_messages: { business_connection_id: "biz", chat: { id: 200, type: "private" }, message_ids: [1, 999] } }]);
   expect(storage.history(firstDialogId)).toEqual([]);
   expect(storage.history(otherConnectionId)[0]?.content).toBe("other");
 
@@ -201,12 +156,7 @@ test("inline correlation survives restart, checks owner/query/id and expiry; dis
   }
   const id = action.resultId;
   expect(id.length).toBeLessThanOrEqual(64);
-  const inline: ConversationIdentity = {
-    bot_id: "42",
-    mode: "inline",
-    connection_id: "",
-    scope_id: "100",
-  };
+  const inline: ConversationIdentity = { bot_id: "42", mode: "inline", connection_id: "", scope_id: "100" };
   expect(storage.getConversation(inline)).toBeUndefined();
   storage.close();
   storage = Storage.open(databasePath);
@@ -221,9 +171,7 @@ test("inline correlation survives restart, checks owner/query/id and expiry; dis
     throw new Error("missing chat");
   }
   expect(storage.history(chat.id).map((telegramMessage) => telegramMessage.source_message_id)).toEqual(["good", "good2"]);
-  expect(storage.getJob(JSON.stringify([chat.id, "good"]))?.payload).toMatchObject({
-    inline_message_id: "good",
-  });
+  expect(storage.getJob(JSON.stringify([chat.id, "good"]))?.payload).toMatchObject({ inline_message_id: "good" });
   commit([chosen(10, id, "expired")], now + 16 * 60000);
   expect(storage.history(chat.id)).toHaveLength(2);
 });
@@ -235,35 +183,16 @@ test("reaction transport uses exactly one emoji, explicitly refuses Business and
   });
   const transport = createTelegramTransport("42:synthetic", fake);
   expect(await transport.setMessageReaction({ mode: "ordinary", chatId: "100", messageId: "1" }, "🔥", signal)).toBe(true);
-  expect(fake.mock.calls[0]?.[1]).toMatchObject({
-    body: expect.stringContaining('"is_big":false'),
-  });
-  expect(fake.mock.calls[0]?.[1]).toMatchObject({
-    body: expect.stringContaining('"reaction":[{"type":"emoji","emoji":"🔥"}]'),
-  });
+  expect(fake.mock.calls[0]?.[1]).toMatchObject({ body: expect.stringContaining('"is_big":false') });
+  expect(fake.mock.calls[0]?.[1]).toMatchObject({ body: expect.stringContaining('"reaction":[{"type":"emoji","emoji":"🔥"}]') });
   expect(await transport.setMessageReaction({ mode: "business", chatId: "100", messageId: "1", connectionId: "biz" }, "🔥", signal)).toBe(false);
   expect(await transport.setMessageReaction({ mode: "inline", inlineId: "1" }, "🔥", signal)).toBe(false);
   expect(fake).toHaveBeenCalledTimes(1);
 });
 
 test("reaction guard checks global switch, generation, ownership, dedup and emoji", async () => {
-  commit([
-    {
-      update_id: 1,
-      message: {
-        message_id: 1,
-        from: owner,
-        chat: { id: 100, type: "private" },
-        text: "hello",
-      },
-    },
-  ]);
-  const dest: ConversationIdentity = {
-    bot_id: "42",
-    mode: "ordinary",
-    connection_id: "",
-    scope_id: "100",
-  };
+  commit([{ update_id: 1, message: { message_id: 1, from: owner, chat: { id: 100, type: "private" }, text: "hello" } }]);
+  const dest: ConversationIdentity = { bot_id: "42", mode: "ordinary", connection_id: "", scope_id: "100" };
   const transport = { setMessageReaction: vi.fn(async () => true) };
   const policy = { reactionsEnabled: true, reactionProbability: 1 };
 
@@ -281,21 +210,11 @@ test("reaction guard checks global switch, generation, ownership, dedup and emoj
 });
 
 test.each(["0", "1", "0.7"])("reaction probability accepts %s", (value) => {
-  expect(
-    loadConfig({
-      ...validEnvironment,
-      CONVERSATION_REACTION_PROBABILITY: value,
-    }).conversation.reactionProbability,
-  ).toBe(Number(value));
+  expect(loadConfig({ ...validEnvironment, CONVERSATION_REACTION_PROBABILITY: value }).conversation.reactionProbability).toBe(Number(value));
 });
 
 test.each(["-0.1", "1.1", "abc", ""])("reaction probability rejects %s", (value) => {
-  expect(() =>
-    loadConfig({
-      ...validEnvironment,
-      CONVERSATION_REACTION_PROBABILITY: value,
-    }),
-  ).toThrow("CONVERSATION_REACTION_PROBABILITY");
+  expect(() => loadConfig({ ...validEnvironment, CONVERSATION_REACTION_PROBABILITY: value })).toThrow("CONVERSATION_REACTION_PROBABILITY");
 });
 
 test("inline callback is informational, checks owner, result and destination and never creates another job", () => {
@@ -306,10 +225,7 @@ test("inline callback is informational, checks owner, result and destination and
   const id = first.resultId;
   commit([chosen(2, id, "inline")]);
   function callback(update_id: number, from = owner, data = id, inline_message_id = "inline") {
-    return {
-      update_id,
-      callback_query: { id: String(update_id), from, data, inline_message_id },
-    };
+    return { update_id, callback_query: { id: String(update_id), from, data, inline_message_id } };
   }
   const actions = commit([callback(3), callback(4, peer), callback(5, owner, id, "forged"), callback(6, owner, "bad"), callback(6, owner, "bad")]);
   expect(actions).toEqual([
@@ -318,12 +234,7 @@ test("inline callback is informational, checks owner, result and destination and
     { kind: "callback", callbackId: "5", valid: false },
     { kind: "callback", callbackId: "6", valid: false },
   ]);
-  const conversation = storage.getConversation({
-    bot_id: "42",
-    mode: "inline",
-    connection_id: "",
-    scope_id: "100",
-  });
+  const conversation = storage.getConversation({ bot_id: "42", mode: "inline", connection_id: "", scope_id: "100" });
   if (!conversation) {
     throw new Error("missing dialog");
   }
@@ -368,10 +279,7 @@ test("transport separates outgoing destinations, inline caching and safe non-ret
     if (!options || typeof options !== "object" || !("body" in options) || typeof options.body !== "string") {
       throw new Error("invalid mock");
     }
-    calls.push({
-      method: String(url).split("/").at(-1) ?? "",
-      body: JSON.parse(options.body),
-    });
+    calls.push({ method: String(url).split("/").at(-1) ?? "", body: JSON.parse(options.body) });
     return Response.json({ ok: true, result: true });
   });
   const transport = createTelegramTransport("42:synthetic", fake);
@@ -382,61 +290,23 @@ test("transport separates outgoing destinations, inline caching and safe non-ret
   await transport.answerCallbackQuery("callback", signal);
   expect(calls).toEqual([
     { method: "sendMessage", body: { chat_id: "100", text: "hello" } },
-    {
-      method: "sendMessage",
-      body: {
-        chat_id: "200",
-        business_connection_id: "biz",
-        text: "AI-ассистент: hello",
-      },
-    },
-    {
-      method: "editMessageText",
-      body: { inline_message_id: "inline", text: "hello" },
-    },
-    {
-      method: "answerInlineQuery",
-      body: {
-        inline_query_id: "query",
-        results: [],
-        cache_time: 0,
-        is_personal: true,
-      },
-    },
+    { method: "sendMessage", body: { chat_id: "200", business_connection_id: "biz", text: "AI-ассистент: hello" } },
+    { method: "editMessageText", body: { inline_message_id: "inline", text: "hello" } },
+    { method: "answerInlineQuery", body: { inline_query_id: "query", results: [], cache_time: 0, is_personal: true } },
     { method: "answerCallbackQuery", body: { callback_query_id: "callback" } },
   ]);
   fake.mockRejectedValueOnce(new Error("synthetic-secret"));
   await expect(transport.sendMessage({ mode: "ordinary", chatId: "100" }, "hello", signal)).rejects.toThrow("uncertain");
   expect(fake).toHaveBeenCalledTimes(6);
-  fake.mockResolvedValueOnce(
-    Response.json({
-      ok: false,
-      error_code: 400,
-      description: "synthetic-secret",
-    }),
-  );
+  fake.mockResolvedValueOnce(Response.json({ ok: false, error_code: 400, description: "synthetic-secret" }));
   expect(await transport.setMessageReaction({ mode: "ordinary", chatId: "100", messageId: "1" }, "🔥", signal)).toBe(false);
   expect(fake).toHaveBeenCalledTimes(7);
 });
 
 test("ordinary media captions and commands cannot create AI jobs or reaction claims", () => {
-  const make = (update_id: number, message_id: number, text: string, extra = {}) => ({
-    update_id,
-    message: {
-      message_id,
-      chat: { id: 100, type: "private" },
-      from: owner,
-      text,
-      ...extra,
-    },
-  });
+  const make = (update_id: number, message_id: number, text: string, extra = {}) => ({ update_id, message: { message_id, chat: { id: 100, type: "private" }, from: owner, text, ...extra } });
   commit([make(1, 1, "/start"), make(2, 2, "caption", { photo: [] }), make(3, 3, "real")]);
-  const dest: ConversationIdentity = {
-    bot_id: "42",
-    mode: "ordinary",
-    connection_id: "",
-    scope_id: "100",
-  };
+  const dest: ConversationIdentity = { bot_id: "42", mode: "ordinary", connection_id: "", scope_id: "100" };
   const chat = storage.getConversation(dest);
   if (!chat) {
     throw new Error("missing chat");
@@ -457,30 +327,14 @@ test("single Gateway answers personal Inline placeholder after committing and ac
     ownerId: "100",
     now: () => now,
     transport: {
-      getMe: async () => ({
-        id: 42,
-        is_bot: true,
-        first_name: "Mock",
-        username: "mock_bot",
-      }),
+      getMe: async () => ({ id: 42, is_bot: true, first_name: "Mock", username: "mock_bot" }),
       getUpdates: async () => {
         count++;
         if (count === 1) {
           return [query(1)];
         }
         if (count === 2) {
-          return [
-            chosen(2, resultId, "inline"),
-            {
-              update_id: 3,
-              callback_query: {
-                id: "cb",
-                from: owner,
-                data: resultId,
-                inline_message_id: "inline",
-              },
-            },
-          ];
+          return [chosen(2, resultId, "inline"), { update_id: 3, callback_query: { id: "cb", from: owner, data: resultId, inline_message_id: "inline" } }];
         }
         abort.abort();
         return [];
@@ -489,13 +343,9 @@ test("single Gateway answers personal Inline placeholder after committing and ac
         expect(storage.getCursor("42")?.last_committed_offset).toBe("2");
         expect(id).toBe("query-1");
         expect(results).toHaveLength(1);
-        expect(results[0]?.input_message_content).toEqual({
-          message_text: "⏳ Готовлю ответ…",
-        });
+        expect(results[0]?.input_message_content).toEqual({ message_text: "⏳ Готовлю ответ…" });
         resultId = results[0]?.id ?? "";
-        expect(results[0]?.reply_markup).toEqual({
-          inline_keyboard: [[{ text: "Ожидайте ответ", callback_data: resultId }]],
-        });
+        expect(results[0]?.reply_markup).toEqual({ inline_keyboard: [[{ text: "Ожидайте ответ", callback_data: resultId }]] });
         return true;
       },
       answerCallbackQuery: async (id) => {
@@ -506,12 +356,7 @@ test("single Gateway answers personal Inline placeholder after committing and ac
     },
   });
   await gateway.run(abort.signal);
-  const conversation = storage.getConversation({
-    bot_id: "42",
-    mode: "inline",
-    connection_id: "",
-    scope_id: "100",
-  });
+  const conversation = storage.getConversation({ bot_id: "42", mode: "inline", connection_id: "", scope_id: "100" });
   expect(conversation).toBeDefined();
   expect(resultId).not.toBe("");
   if (conversation) {

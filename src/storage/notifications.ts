@@ -69,22 +69,22 @@ export function notificationStore(database: Database, botId: string, ownerId: st
   function take(now: number, busy: string[]) {
     return atomic(database, () => {
       const direct = get(database, NEXT_DIRECT, botId, ownerId);
-      const admin = get(database, NEXT_ADMIN, botId, ownerId);
-      const last = admin && get(database, LAST_ADMIN, botId, ownerId)?.last;
-      const allowed = typeof last === "number" ? last + MINUTE_MS : now;
-      const row = direct ?? admin;
+      const row = direct ?? get(database, NEXT_ADMIN, botId, ownerId);
       if (!row) {
         return {};
       }
-      const at = Math.max(Number(row.not_before), direct ? now : allowed);
+      // User-facing replies are independent of the administrative rate limit.
+      const last = direct ? undefined : get(database, LAST_ADMIN, botId, ownerId)?.last;
+      const allowed = typeof last === "number" ? last + MINUTE_MS : now;
+      const at = Math.max(Number(row.not_before), allowed);
       if (at > now) {
         return { at };
       }
 
       const reason = reasonSchema.parse(row.reason);
       const id = String(row.job_id);
-      const chatId = String(get(database, "SELECT conversation_id FROM jobs WHERE id=?", id)?.conversation_id);
-      if (direct && busy.includes(chatId)) {
+      const chatId = direct ? String(get(database, "SELECT conversation_id FROM jobs WHERE id=?", id)?.conversation_id) : undefined;
+      if (chatId !== undefined && busy.includes(chatId)) {
         return {};
       }
       const target = reason === NOTICE.INLINE ? get(database, INLINE_TARGET, id, botId, ownerId)?.target : ownerId;
@@ -94,7 +94,7 @@ export function notificationStore(database: Database, botId: string, ownerId: st
       }
       const batch = randomUUID();
       const count = Number(run(database, CLAIM, batch, now, botId, ownerId, reason, now, id).changes);
-      return { notice: { batch, reason, count, target }, chatId: direct ? chatId : batch };
+      return { notice: { batch, reason, count, target }, chatId: chatId ?? batch };
     });
   }
 

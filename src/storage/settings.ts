@@ -9,16 +9,13 @@ import { all, get, run } from "./database.ts";
 import type { Jobs } from "./jobs.ts";
 import { type Conversation, type ConversationIdentity, conversationRow, type Settings, settingsInput, settingsRow } from "./models.ts";
 
-const connectionSchema = zod.object({
-  owner_id: zod.string(),
-  enabled: zod.union([zod.literal(0), zod.literal(1)]),
-  rights: zod.string(),
-});
+const connectionSchema = zod.object({ owner_id: zod.string(), enabled: zod.union([zod.literal(0), zod.literal(1)]), rights: zod.string() });
 const rightsSchema = zod.record(zod.string(), zod.boolean());
 
 const identifierSchema = zod.string();
 const countsSchema = zod.object({ active: zod.int(), disabled: zod.int(), canReply: zod.int() });
 
+const GET_SETTINGS = "SELECT * FROM chat_settings WHERE conversation_id = ?";
 const SAVE_SETTINGS = `
   INSERT INTO chat_settings (conversation_id, allow_auto, tool_policy,
     owner_pause, style, retention)
@@ -111,22 +108,18 @@ const CLEAR_TARGETS = `
 `;
 
 export function settingsStore(database: Database, conversations: Conversations, jobs: Jobs) {
+  function writeSettings(sql: typeof SAVE_SETTINGS | typeof SAVE_TOOLS, id: string, settings: Settings, tools: Settings["tool_policy"]) {
+    const { allow_auto, owner_pause, style, retention } = settings;
+    run(database, sql, id, Number(allow_auto), JSON.stringify(tools), Number(owner_pause), JSON.stringify(style), JSON.stringify(retention));
+  }
+
   function saveSettings(settings: Settings) {
     const validated = settingsInput.parse(settings);
-    run(
-      database,
-      SAVE_SETTINGS,
-      validated.conversation_id,
-      Number(validated.allow_auto),
-      JSON.stringify(validated.tool_policy),
-      Number(validated.owner_pause),
-      JSON.stringify(validated.style),
-      JSON.stringify(validated.retention),
-    );
+    writeSettings(SAVE_SETTINGS, validated.conversation_id, validated, validated.tool_policy);
   }
 
   function getSettings(id: string) {
-    const row = get(database, "SELECT * FROM chat_settings WHERE conversation_id = ?", id);
+    const row = get(database, GET_SETTINGS, id);
     return row === undefined ? undefined : settingsRow.parse(row);
   }
 
@@ -138,12 +131,7 @@ export function settingsStore(database: Database, conversations: Conversations, 
 
     const parsed = connectionSchema.parse(row);
 
-    return {
-      connectionId,
-      ownerId: parsed.owner_id,
-      enabled: parsed.enabled === 1,
-      rights: rightsSchema.parse(JSON.parse(parsed.rights)),
-    };
+    return { connectionId, ownerId: parsed.owner_id, enabled: parsed.enabled === 1, rights: rightsSchema.parse(JSON.parse(parsed.rights)) };
   }
 
   function saveConnection(botId: string, connection: BusinessConnection, now: number) {
@@ -179,16 +167,9 @@ export function settingsStore(database: Database, conversations: Conversations, 
   }
 
   function savePreferences(botId: string, ownerId: string, preferences: Preferences) {
-    const validatedPreferences = preferencesSchema.parse(preferences);
-    run(
-      database,
-      SAVE_PREFERENCES,
-      botId,
-      ownerId,
-      Number(validatedPreferences.businessAll),
-      validatedPreferences.reactionsEnabled === null ? null : Number(validatedPreferences.reactionsEnabled),
-      validatedPreferences.reactionProbability,
-    );
+    const { businessAll, reactionsEnabled, reactionProbability } = preferencesSchema.parse(preferences);
+    const enabled = reactionsEnabled === null ? null : Number(reactionsEnabled);
+    run(database, SAVE_PREFERENCES, botId, ownerId, Number(businessAll), enabled, reactionProbability);
   }
 
   function ownedConversation(botId: string, ownerId: string, id: string) {
@@ -210,20 +191,11 @@ export function settingsStore(database: Database, conversations: Conversations, 
   }
 
   function saveToolSettings(conversation: Conversation, settings: Settings, toolPolicy: Settings["tool_policy"]) {
-    run(
-      database,
-      SAVE_TOOLS,
-      conversation.id,
-      Number(settings.allow_auto),
-      JSON.stringify(toolPolicy),
-      Number(settings.owner_pause),
-      JSON.stringify(settings.style),
-      JSON.stringify(settings.retention),
-    );
+    writeSettings(SAVE_TOOLS, conversation.id, settings, toolPolicy);
   }
 
   function settingsOrDefault(conversation: Conversation, ownerId: string, policy: AdminPolicy): Settings {
-    const row = get(database, "SELECT * FROM chat_settings WHERE conversation_id = ?", conversation.id);
+    const row = get(database, GET_SETTINGS, conversation.id);
     if (row) {
       const settings = settingsRow.parse(row);
       if (conversation.mode === CONVERSATION_MODE.BUSINESS && row.access_inherited === 1) {

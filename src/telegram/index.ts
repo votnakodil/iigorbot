@@ -13,21 +13,12 @@ import { ALLOWED_UPDATES, botIdentity, connectionSchema, normalizeBatch } from "
 
 const activeBots = new Set<string>();
 
-const adminMessage = zod.object({
-  message_id: zod.int().positive(),
-  chat: zod.object({ id: zod.int(), type: zod.literal(PRIVATE_CHAT) }),
-});
+const adminMessage = zod.object({ message_id: zod.int().positive(), chat: zod.object({ id: zod.int(), type: zod.literal(PRIVATE_CHAT) }) });
 
 function inlineArticle(resultId: string): InlineQueryResultArticle {
   const button = { text: MESSAGE.WAIT, callback_data: resultId };
 
-  return {
-    type: "article",
-    id: resultId,
-    title: MESSAGE.ASK,
-    input_message_content: { message_text: MESSAGE.PREPARING },
-    reply_markup: { inline_keyboard: [[button]] },
-  };
+  return { type: "article", id: resultId, title: MESSAGE.ASK, input_message_content: { message_text: MESSAGE.PREPARING }, reply_markup: { inline_keyboard: [[button]] } };
 }
 
 type GatewayDependencies = {
@@ -121,7 +112,10 @@ export class TelegramGateway {
         const batch = normalizeBatch(raw, botId, ownerId, receivedAt, me.data.username);
         if (batch.length === 0) {
           // Drain the committed prefix before resuming any stored work.
-          const id = !worker && storage.pendingConnection(botId, verified);
+          if (worker) {
+            continue;
+          }
+          const id = storage.pendingConnection(botId, verified);
           if (id) {
             const check = AbortSignal.any([signal, AbortSignal.timeout(ACTION_TIMEOUT_MS)]);
             const connection = connectionSchema.safeParse(await transport.getBusinessConnection?.(id, check));
@@ -133,18 +127,12 @@ export class TelegramGateway {
             continue;
           }
           verified.clear();
-          worker ??= startQueue({ storage, transport, processors, maxHeavyOperations, processorTimeoutMs, policy, botId, ownerId, now, signal, log, onError: () => failure.abort() });
+          worker = startQueue({ storage, transport, processors, maxHeavyOperations, processorTimeoutMs, policy, botId, ownerId, now, signal, log, onError: () => failure.abort() });
           continue;
         }
 
-        // Whether the successful call omitted its offset must be determined at request time.
         const actions: InlineAction[] = [];
-        storage.commitUpdates(botId, cursor?.last_committed_offset, batch, receivedAt, {
-          epoch: cursor?.epoch ?? 0,
-          recover,
-          actions,
-          policy,
-        });
+        storage.commitUpdates(botId, cursor?.last_committed_offset, batch, receivedAt, { epoch: cursor?.epoch ?? 0, recover, actions, policy });
 
         worker?.wake();
         for (const action of actions) {

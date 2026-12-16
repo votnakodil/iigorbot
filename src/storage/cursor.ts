@@ -1,4 +1,5 @@
 import type { Database } from "node:sqlite";
+import { UPDATE_ID } from "../constants.ts";
 import { get, run } from "./database.ts";
 import { atomic } from "./migrations.ts";
 import { cursorRow, type UpdateInput, updateInput } from "./models.ts";
@@ -37,24 +38,24 @@ export function cursorStore(database: Database) {
 
   // The caller supplies the complete ordered prefix of received updates, not a
   // numeric range: Telegram can skip IDs. The expected cursor rejects stale writers.
-  function advanceCursor(botId: string, expected: string | undefined, received: readonly string[], now: number, epoch = getCursor(botId)?.epoch ?? 0, recovery = false) {
+  function advanceCursor(botId: string, expected: string | undefined, received: readonly string[], now: number, epoch?: number, recovery = false) {
     const previous = getCursor(botId);
+    const activeEpoch = epoch ?? previous?.epoch ?? 0;
     if (previous?.last_committed_offset !== expected) {
       throw new Error("Stale polling cursor");
     }
-    let next = BigInt(recovery ? "0" : (expected ?? "0"));
+    let next = recovery ? 0n : BigInt(expected ?? "0");
     for (const id of received) {
-      if (!/^(0|[1-9]\d*)$/.test(id) || BigInt(id) < next || !hasUpdate(botId, id, epoch)) {
+      if (!UPDATE_ID.test(id)) {
         throw new Error("Invalid or unprocessed polling prefix");
       }
-      next = BigInt(id) + 1n;
+      const updateId = BigInt(id);
+      if (updateId < next || !hasUpdate(botId, id, activeEpoch)) {
+        throw new Error("Invalid or unprocessed polling prefix");
+      }
+      next = updateId + 1n;
     }
-    const cursor = cursorRow.parse({
-      bot_id: botId,
-      epoch,
-      last_committed_offset: next.toString(),
-      updated_at: received.length === 0 && previous ? previous.updated_at : now,
-    });
+    const cursor = cursorRow.parse({ bot_id: botId, epoch: activeEpoch, last_committed_offset: next.toString(), updated_at: received.length === 0 && previous ? previous.updated_at : now });
     run(database, SAVE_CURSOR, cursor.bot_id, cursor.last_committed_offset, cursor.updated_at, cursor.epoch);
     return cursor;
   }

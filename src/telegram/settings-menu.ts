@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { z as zod } from "zod";
 import { CONVERSATION_MODE, DEFAULT_REACTION_PROBABILITY, DIALOG_PAGE_SIZE, EVENT, RESPONSE, TOOL } from "../constants.ts";
 import type { Preferences } from "../preferences.ts";
+import type { Conversation } from "../storage/models.ts";
 import type { AdminStore } from "../storage/settings.ts";
 import { type AdminEvent, type AdminPolicy, type MenuAction, type MenuView, menuAction, type PageAction } from "./commands.ts";
 import { CALLBACK_PREFIX, CLEAR_SCOPE, COMMAND, MENU_ACTION, MENU_LIFETIME_MS, PAGE } from "./constants.ts";
@@ -16,8 +17,12 @@ const choicesSchema = zod.array(menuAction);
 const CALLBACK_PATTERN = new RegExp(`^${CALLBACK_PREFIX}([a-f0-9]{32}):(\\d{1,3})$`);
 const TOOL_NAMES = Object.values(TOOL);
 
-function view(page: PageAction["page"], label: string): MenuButton {
-  return { label, action: { kind: MENU_ACTION.VIEW, page } };
+function view(page: PageAction["page"], label: string, offset?: number): MenuButton {
+  const action: PageAction = { kind: MENU_ACTION.VIEW, page };
+  if (offset !== undefined) {
+    action.offset = offset;
+  }
+  return { label, action };
 }
 
 const BACK = [view(PAGE.SETTINGS, BUTTON.BACK)];
@@ -80,12 +85,12 @@ function businessMenu(context: MenuContext, offset: number, preferences: Prefere
 
   if (offset > 0) {
     const previous = Math.max(0, offset - DIALOG_PAGE_SIZE);
-    buttons.push([{ label: BUTTON.PREVIOUS, action: { kind: MENU_ACTION.VIEW, page: PAGE.BUSINESS, offset: previous } }]);
+    buttons.push([view(PAGE.BUSINESS, BUTTON.PREVIOUS, previous)]);
   }
 
   if (dialogs.length > DIALOG_PAGE_SIZE) {
     const next = offset + DIALOG_PAGE_SIZE;
-    buttons.push([{ label: BUTTON.NEXT, action: { kind: MENU_ACTION.VIEW, page: PAGE.BUSINESS, offset: next } }]);
+    buttons.push([view(PAGE.BUSINESS, BUTTON.NEXT, next)]);
   }
 
   buttons.push(BACK);
@@ -186,6 +191,34 @@ function renderPage(context: MenuContext, action: PageAction): MenuView {
   return { text: settingsText(preferences, policy), buttons: SETTINGS_BUTTONS };
 }
 
+function requestAudio(context: MenuContext, conversation: Conversation): MenuView {
+  context.store.pending(conversation, context.ownerId, context.now);
+  return { text: MESSAGE.REQUEST_AUDIO, buttons: [BACK] };
+}
+
+type ClearAction = Extract<MenuAction, { scope: string }>;
+
+function clearMenu(context: MenuContext, action: ClearAction): MenuView {
+  const { store, botId, ownerId, now } = context;
+  const { scope, id } = action;
+  const target = scope === CLEAR_SCOPE.BUSINESS && id ? store.ownedConversation(botId, ownerId, id) : undefined;
+
+  if (scope === CLEAR_SCOPE.BUSINESS && target?.mode !== CONVERSATION_MODE.BUSINESS) {
+    return { text: MESSAGE.DIALOG_UNAVAILABLE, buttons: [BACK] };
+  }
+
+  if (action.kind === MENU_ACTION.CONFIRM) {
+    const text = scope === CLEAR_SCOPE.ALL ? MESSAGE.CONFIRM_ALL : MESSAGE.CONFIRM_DIALOG;
+    const confirm: MenuButton = { label: BUTTON.CONFIRM, action: { ...action, kind: MENU_ACTION.CLEAR } };
+
+    return { text, buttons: [[confirm, view(PAGE.MEMORY, BUTTON.CANCEL)]] };
+  }
+
+  const count = store.clearScope(botId, ownerId, scope, target?.id, now);
+
+  return { text: memoryCleared(count), buttons: [BACK] };
+}
+
 function buildMenu(context: MenuContext, action: MenuAction): MenuView {
   const { store, botId, ownerId, now, policy } = context;
 
@@ -196,10 +229,7 @@ function buildMenu(context: MenuContext, action: MenuAction): MenuView {
       return { text: MESSAGE.MENU_CLOSED, buttons: [] };
 
     case MENU_ACTION.TRANSCRIBE: {
-      const conversation = store.ordinary(botId, ownerId, now);
-      store.pending(conversation, ownerId, now);
-
-      return { text: MESSAGE.REQUEST_AUDIO, buttons: [BACK] };
+      return requestAudio(context, store.ordinary(botId, ownerId, now));
     }
 
     case MENU_ACTION.BUSINESS_POLICY: {
@@ -222,25 +252,8 @@ function buildMenu(context: MenuContext, action: MenuAction): MenuView {
       return dialogMenu(context, action);
 
     case MENU_ACTION.CONFIRM:
-    case MENU_ACTION.CLEAR: {
-      const { scope, id } = action;
-      const target = scope === CLEAR_SCOPE.BUSINESS && id ? store.ownedConversation(botId, ownerId, id) : undefined;
-
-      if (scope === CLEAR_SCOPE.BUSINESS && target?.mode !== CONVERSATION_MODE.BUSINESS) {
-        return { text: MESSAGE.DIALOG_UNAVAILABLE, buttons: [BACK] };
-      }
-
-      if (action.kind === MENU_ACTION.CONFIRM) {
-        const text = scope === CLEAR_SCOPE.ALL ? MESSAGE.CONFIRM_ALL : MESSAGE.CONFIRM_DIALOG;
-        const confirm: MenuButton = { label: BUTTON.CONFIRM, action: { ...action, kind: MENU_ACTION.CLEAR } };
-
-        return { text, buttons: [[confirm, view(PAGE.MEMORY, BUTTON.CANCEL)]] };
-      }
-
-      const count = store.clearScope(botId, ownerId, scope, target?.id, now);
-
-      return { text: memoryCleared(count), buttons: [BACK] };
-    }
+    case MENU_ACTION.CLEAR:
+      return clearMenu(context, action);
   }
 
   const preferences = store.getPreferences(botId, ownerId);
@@ -356,8 +369,7 @@ export function routeAdmin(store: AdminStore, event: AdminEvent, botId: string, 
         const queued = store.transcription(conversation, ownerId, event.audio, now, true);
         menu = { text: queued ? MESSAGE.AUDIO_QUEUED : MESSAGE.AUDIO_HANDLED, buttons: [] };
       } else {
-        store.pending(conversation, ownerId, now);
-        menu = { text: MESSAGE.REQUEST_AUDIO, buttons: [BACK] };
+        menu = requestAudio(context, conversation);
       }
       break;
     case COMMAND.CLEAR:

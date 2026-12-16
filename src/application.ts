@@ -1,5 +1,5 @@
 import { env, stderr, stdout } from "node:process";
-import { ConfigurationError, loadConfig } from "./config/index.ts";
+import { type AppConfig, ConfigurationError, loadConfig } from "./config/index.ts";
 import type { Processors } from "./conversation/processor.ts";
 import { Storage } from "./storage/index.ts";
 import { TelegramFailure, type TelegramTransport } from "./telegram/api.ts";
@@ -21,7 +21,7 @@ export async function runApplication(options: ApplicationOptions = {}) {
   const log = options.log ?? ((event: string) => stdout.write(`${event}\n`));
   const report = options.error ?? ((event: string) => stderr.write(`${event}\n`));
 
-  let config: ReturnType<typeof loadConfig>;
+  let config: AppConfig;
   try {
     config = loadConfig(environment);
   } catch (error) {
@@ -51,25 +51,21 @@ export async function runApplication(options: ApplicationOptions = {}) {
 
   try {
     log("iigorbot initialized");
-    // Stage 02.1 intentionally has no live polling entry point.
-    // A transport must be supplied explicitly by the caller.
+    // A plain startup must never contact Telegram.
     if (transportFactory) {
+      const { conversation, telegram, tools } = config;
       const gateway = new TelegramGateway({
         storage,
         processors: options.processors ?? {},
-        processorTimeoutMs: config.conversation.processorTimeoutMs,
-        maxHeavyOperations: config.conversation.maxHeavyOperations,
-        transport: transportFactory(config.telegram.botToken),
-        ownerId: config.telegram.ownerUserId,
+        processorTimeoutMs: conversation.processorTimeoutMs,
+        maxHeavyOperations: conversation.maxHeavyOperations,
+        transport: transportFactory(telegram.botToken),
+        ownerId: telegram.ownerUserId,
         policy: {
-          reactionsEnabled: config.conversation.reactionsEnabled,
-          reactionProbability: config.conversation.reactionProbability,
-          maxInteractions: config.conversation.maxInteractions,
-          tools: {
-            tavily: config.tools.tavily.enabled,
-            wikipedia: config.tools.wikipedia.enabled,
-            deepl: config.tools.deepl.enabled,
-          },
+          reactionsEnabled: conversation.reactionsEnabled,
+          reactionProbability: conversation.reactionProbability,
+          maxInteractions: conversation.maxInteractions,
+          tools: { tavily: tools.tavily.enabled, wikipedia: tools.wikipedia.enabled, deepl: tools.deepl.enabled },
         },
         log,
       });

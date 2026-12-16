@@ -30,12 +30,7 @@ type BatchItem<Action> = {
   incoming?: { date?: number; identity: ConversationIdentity; messageId: string; content: string };
 };
 
-type CommitOptions<Action> = {
-  epoch: number;
-  recover: boolean;
-  actions?: (StoredAction | Action)[];
-  policy?: AdminPolicy;
-};
+type CommitOptions<Action> = { epoch: number; recover: boolean; actions?: (StoredAction | Action)[]; policy?: AdminPolicy };
 
 const EXPIRE_PENDING = `
   UPDATE pending_commands
@@ -146,8 +141,9 @@ export class Storage {
       throw new Error("Invalid interaction limit");
     }
 
-    const location = path === ":memory:" ? path : resolve(path);
-    if (location !== ":memory:") {
+    const inMemory = path === ":memory:";
+    const location = inMemory ? path : resolve(path);
+    if (!inMemory) {
       try {
         reserveFile(location);
       } catch (error) {
@@ -157,17 +153,12 @@ export class Storage {
       }
     }
 
-    const database = new Database(location, {
-      defensive: true,
-      allowExtension: false,
-      enableForeignKeyConstraints: true,
-      timeout: BUSY_TIMEOUT_MS,
-    });
+    const database = new Database(location, { defensive: true, allowExtension: false, enableForeignKeyConstraints: true, timeout: BUSY_TIMEOUT_MS });
     try {
-      const mode = get(database, path === ":memory:" ? "PRAGMA journal_mode" : "PRAGMA journal_mode=WAL")?.journal_mode;
+      const mode = get(database, inMemory ? "PRAGMA journal_mode" : "PRAGMA journal_mode=WAL")?.journal_mode;
       database.exec("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON");
       if (
-        mode !== (path === ":memory:" ? "memory" : "wal") ||
+        mode !== (inMemory ? "memory" : "wal") ||
         get(database, "PRAGMA synchronous")?.synchronous !== 2 ||
         get(database, "PRAGMA foreign_keys")?.foreign_keys !== 1 ||
         get(database, "PRAGMA busy_timeout")?.timeout !== BUSY_TIMEOUT_MS
@@ -213,14 +204,7 @@ export class Storage {
     ) {
       throw new Error("Invalid SQLite diagnostics");
     }
-    return {
-      sqliteVersion,
-      schemaVersion,
-      journalMode,
-      synchronous,
-      foreignKeys,
-      busyTimeout,
-    };
+    return { sqliteVersion, schemaVersion, journalMode, synchronous, foreignKeys, busyTimeout };
   }
 
   close() {
@@ -265,6 +249,7 @@ export class Storage {
 
       const epoch = currentEpoch + Number(recovery);
       const advance: string[] = [];
+      const offset = BigInt(expected ?? "0");
       let last: bigint | undefined;
       run(this.#database, "DELETE FROM inline_queries WHERE expires_at <= ?", now);
       run(this.#database, "DELETE FROM admin_menus WHERE expires_at <= ?", now);
@@ -280,7 +265,7 @@ export class Storage {
         }
 
         last = id;
-        if (!recovery && id < BigInt(expected ?? "0")) {
+        if (!recovery && id < offset) {
           if (!this.hasUpdate(botId, update.update_id, epoch)) {
             throw new Error("Invalid polling prefix");
           }
