@@ -1,6 +1,6 @@
 import type { ReactionTypeEmoji } from "grammy/types";
 import { z as zod } from "zod";
-import { CONVERSATION_MODE, JOB_TYPE, MAX_GROUP_SIZE, MAX_REPLY_PARTS, RESULT } from "../constants.ts";
+import { CONVERSATION_MODE, INTENT, JOB_TYPE, MAX_GROUP_SIZE, MAX_REPLY_PARTS, RESULT } from "../constants.ts";
 import type { AudioInput } from "../interactions.ts";
 import type { Conversation, Outbox } from "../storage/models.ts";
 import { validReaction } from "../telegram/api.ts";
@@ -13,20 +13,24 @@ type Input =
   | { type: typeof JOB_TYPE.INLINE; messages: InputMessage[]; inlineId: string }
   | { type: typeof JOB_TYPE.TRANSCRIBE; audio: AudioInput };
 
-export type Task = Input & { id: string; conversation: Conversation };
+export type Task = Input & { id: string; attempt: number; conversation: Conversation };
 
 const reaction = zod.strictObject({
   messageId: zod.string().regex(/^[1-9]\d*$/),
   emoji: zod.custom<ReactionTypeEmoji["emoji"]>(validReaction),
 });
 
+const intent = zod.enum(INTENT).optional();
 const reply = zod.strictObject({
   kind: zod.literal(RESULT.REPLY),
+  intent,
   texts: zod.array(zod.string().trim().min(1)).max(MAX_REPLY_PARTS).default([]),
   reactions: zod.array(reaction).max(MAX_GROUP_SIZE).default([]),
 });
 
-const result = zod.discriminatedUnion("kind", [reply, zod.strictObject({ kind: zod.literal(RESULT.NONE) }), zod.strictObject({ kind: zod.literal(RESULT.HANDOFF) })]);
+const none = zod.strictObject({ kind: zod.literal(RESULT.NONE), intent });
+const handoff = zod.strictObject({ kind: zod.literal(RESULT.HANDOFF) });
+const result = zod.discriminatedUnion("kind", [reply, none, handoff]);
 export type Processor = (task: Task, signal: AbortSignal) => Promise<zod.input<typeof result>>;
 export type Processors = Partial<Record<Task["type"], Processor>>;
 type Action = Pick<Outbox, "destination" | "content">;
@@ -44,8 +48,11 @@ function limitText(text: string, limit: number) {
 export function validateResult(task: Task, value: unknown) {
   const parsed = result.parse(value);
   const actions: Action[] = [];
-  if (parsed.kind !== RESULT.REPLY) {
+  if (parsed.kind === RESULT.HANDOFF) {
     return { kind: parsed.kind, actions };
+  }
+  if (parsed.kind === RESULT.NONE) {
+    return { kind: parsed.kind, intent: parsed.intent, actions };
   }
 
   const chat = task.conversation;
@@ -75,5 +82,5 @@ export function validateResult(task: Task, value: unknown) {
   if (!actions.length) {
     throw new Error("Missing action");
   }
-  return { kind: parsed.kind, actions };
+  return { kind: parsed.kind, intent: parsed.intent, actions };
 }

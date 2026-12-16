@@ -17,6 +17,7 @@ describe("loadConfig", () => {
       DEEPL_ENABLED: "true",
       DEEPL_API_KEY: "synthetic-translation-key",
       CONVERSATION_MAX_INTERACTIONS: "5",
+      CONVERSATION_MANUAL_PAUSE_MS: "60000",
       CONVERSATION_MERGE_WINDOW_MS: "500",
       CONVERSATION_MERGE_MAX_WAIT_MS: "2000",
       CONVERSATION_MAX_HEAVY_OPERATIONS: "2",
@@ -47,6 +48,7 @@ describe("loadConfig", () => {
       },
       conversation: {
         maxInteractions: 5,
+        manualPauseMs: 60000,
         mergeWindowMs: 500,
         mergeMaxWaitMs: 2000,
         maxHeavyOperations: 2,
@@ -73,6 +75,7 @@ describe("loadConfig", () => {
     });
     expect(config.conversation).toEqual({
       maxInteractions: 10,
+      manualPauseMs: 300000,
       mergeWindowMs: 1000,
       mergeMaxWaitMs: 5000,
       maxHeavyOperations: 1,
@@ -185,4 +188,8 @@ describe("loadConfig", () => {
       expect(String(error)).not.toContain(validEnvironment.TELEGRAM_BOT_TOKEN);
     }
   });
+});
+
+test.each(["999", "86400001", "1000.5", "invalid"])("rejects unsafe manual pause %s", (value) => {
+  expect(() => loadConfig({ ...validEnvironment, CONVERSATION_MANUAL_PAUSE_MS: value })).toThrow(ConfigurationError);
 });

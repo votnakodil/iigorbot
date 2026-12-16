@@ -317,6 +317,7 @@ export function routeAdmin(store: AdminStore, event: AdminEvent, botId: string, 
     actions.push({ kind: RESPONSE.CALLBACK, callbackId: event.callbackId, valid: !!action });
 
     if (action) {
+      store.sealGroup(store.ordinary(botId, ownerId, now));
       const menu = buildMenu(context, action);
       respondMenu(context, menu, actions, event.messageId);
     }
@@ -344,6 +345,7 @@ export function routeAdmin(store: AdminStore, event: AdminEvent, botId: string, 
 
   let menu: MenuView;
 
+  store.sealGroup(conversation);
   switch (event.command) {
     case COMMAND.CANCEL:
       store.cancelPending(conversation.id, ownerId);

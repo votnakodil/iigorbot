@@ -1,5 +1,5 @@
 import type { Database } from "node:sqlite";
-import { CONVERSATION_MODE, JOB_STATUS, JOB_TYPE, MAX_GROUP_SIZE, type MERGE_DEFAULTS, MESSAGE_ROLE } from "../constants.ts";
+import { CONVERSATION_MODE, DAY_MS, JOB_STATUS, JOB_TYPE, MAX_GROUP_SIZE, type MERGE_DEFAULTS, MESSAGE_ROLE } from "../constants.ts";
 import type { Conversations } from "./conversations.ts";
 import { all, get, run } from "./database.ts";
 import { atomic } from "./migrations.ts";
@@ -46,11 +46,37 @@ const FIND_DUPLICATE = `
 `;
 
 const LAST_GROUP = `
-  SELECT id, type, status, created_at, not_before
+  SELECT id, type, status, created_at, not_before, attempt, lease_until, json_extract(payload, '$.sealed') AS sealed
   FROM jobs
   WHERE conversation_id = ? AND generation = ? AND leader_id IS NULL
     AND status IN ('queued','running','ready','sending','uncertain') AND (outcome IS NULL OR outcome='reply')
   ORDER BY rowid DESC LIMIT 1
+`;
+
+const HAS_OUTPUT = `
+  SELECT 1 FROM outbox WHERE job_id = ?
+  UNION ALL
+  SELECT 1 FROM reaction_claims WHERE job_id = ?
+  UNION ALL
+  SELECT 1 FROM jobs member JOIN reaction_claims claim ON claim.job_id = member.id WHERE member.leader_id = ?
+  LIMIT 1
+`;
+
+// Resolve only member rowids. NOT INDEXED keeps SQLite from scanning all jobs with a matching status.
+export const GROUP = `rowid IN (
+  SELECT rowid FROM jobs WHERE id = ?
+  UNION ALL
+  SELECT rowid FROM jobs WHERE leader_id = ?
+)`;
+const REQUEUE = `
+  UPDATE jobs NOT INDEXED SET status='queued', lease_until=NULL, not_before=?, updated_at=?
+  WHERE ${GROUP}
+    AND status='running'
+`;
+
+const SEAL_GROUP = `
+  UPDATE jobs SET payload=json_set(payload, '$.sealed', 1)
+  WHERE id=? AND status IN ('queued','running')
 `;
 
 const EXTEND_GROUP = `
@@ -59,21 +85,50 @@ const EXTEND_GROUP = `
 `;
 
 export function jobStore(database: Database, conversations: Conversations, merge: typeof MERGE_DEFAULTS) {
-  function planGroup(chat: Conversation, now: number) {
+  function sealGroup(chat: Conversation) {
+    const last = get(database, LAST_GROUP, chat.id, chat.generation);
+    if (last?.type === TEXT_JOB[chat.mode]) {
+      run(database, SEAL_GROUP, String(last.id));
+    }
+  }
+
+  function planGroup(chat: Conversation, now: number, date: number) {
     if (chat.mode === CONVERSATION_MODE.INLINE) {
       return { deadline: now };
     }
 
     const deadline = now + merge.mergeWindowMs;
     const last = get(database, LAST_GROUP, chat.id, chat.generation);
-    if (!last || last.type !== TEXT_JOB[chat.mode] || last.status !== JOB_STATUS.QUEUED || Number(last.not_before) <= now) {
+    if (!last || last.sealed || last.type !== TEXT_JOB[chat.mode] || (chat.manual_until ?? 0) > now) {
       return { deadline };
     }
 
-    const until = Math.min(deadline, Number(last.created_at) + merge.mergeMaxWaitMs);
     const leader = String(last.id);
+    const until = Math.min(deadline, Number(last.created_at) + merge.mergeMaxWaitMs);
+    const running = last.status === JOB_STATUS.RUNNING;
+    if (running) {
+      if (last.attempt !== 1 || Number(last.lease_until) <= now || until <= now) {
+        return { deadline };
+      }
+      if (chat.mode === CONVERSATION_MODE.BUSINESS && (date > now || now - date >= DAY_MS)) {
+        return { deadline };
+      }
+      if (chat.mode === CONVERSATION_MODE.ORDINARY && get(database, "SELECT 1 FROM chat_settings WHERE conversation_id=? AND (owner_pause OR NOT allow_auto)", chat.id)) {
+        return { deadline };
+      }
+    } else if (last.status !== JOB_STATUS.QUEUED || Number(last.not_before) <= now) {
+      return { deadline };
+    }
+
+    if (get(database, HAS_OUTPUT, leader, leader, leader)) {
+      return { deadline };
+    }
+
     const extended = run(database, EXTEND_GROUP, until, now, leader, leader, MAX_GROUP_SIZE - 1);
 
+    if (extended.changes && running) {
+      run(database, REQUEUE, until, now, leader, leader);
+    }
     return extended.changes ? { leader, deadline: until } : { deadline };
   }
 
@@ -170,7 +225,7 @@ export function jobStore(database: Database, conversations: Conversations, merge
       return;
     }
 
-    const group = planGroup(conversation, update.received_at);
+    const group = planGroup(conversation, update.received_at, date);
     const message = conversations.addMessage({
       conversation_id: conversation.id,
       role: MESSAGE_ROLE.USER,
@@ -213,6 +268,7 @@ export function jobStore(database: Database, conversations: Conversations, merge
     getOutbox,
     saveJobWithOutbox,
     queueIncoming,
+    sealGroup,
   };
 }
 

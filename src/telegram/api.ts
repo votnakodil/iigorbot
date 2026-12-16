@@ -32,6 +32,7 @@ export interface ResponseTransport {
   getBusinessConnection(id: string, signal: AbortSignal): Promise<unknown>;
   sendAdminMessage(chatId: string, text: string, keyboard: InlineKeyboardMarkup, signal: AbortSignal): Promise<unknown>;
   editAdminMessage(chatId: string, messageId: number, text: string, keyboard: InlineKeyboardMarkup, signal: AbortSignal): Promise<unknown>;
+  sendTyping(destination: TextDestination, signal: AbortSignal): Promise<boolean>;
   sendMessage(destination: TextDestination, text: string, signal: AbortSignal): Promise<unknown>;
   answerInlineQuery(queryId: string, results: readonly InlineQueryResultArticle[], signal: AbortSignal): Promise<unknown>;
   editInlineMessage(inlineId: string, text: string, signal: AbortSignal): Promise<unknown>;
@@ -55,7 +56,7 @@ async function withSignal<T>(signal: AbortSignal, action: (signal: GrammyAbortCo
   }
 }
 
-function validChatId(chatId: string) {
+export function validChatId(chatId: string) {
   return /^[1-9]\d*$/.test(chatId) && Number.isSafeInteger(Number(chatId));
 }
 
@@ -87,6 +88,19 @@ export function createTelegramTransport(token: string, fetchOverride?: (url: str
       }
     },
     getBusinessConnection: (id, signal) => outbound(signal, (inner) => api.getBusinessConnection(id, inner)),
+    sendTyping: (destination, signal) =>
+      outbound(signal, (inner) => {
+        if (!validChatId(destination.chatId)) {
+          throw new TelegramFailure("invalid private chat");
+        }
+        if (destination.mode === CONVERSATION_MODE.BUSINESS && destination.connectionId.trim()) {
+          return api.sendChatAction(destination.chatId, "typing", { business_connection_id: destination.connectionId }, inner);
+        }
+        if (destination.mode !== CONVERSATION_MODE.ORDINARY) {
+          throw new TelegramFailure("invalid typing destination");
+        }
+        return api.sendChatAction(destination.chatId, "typing", {}, inner);
+      }),
     sendMessage: (destination, text, signal) =>
       outbound(signal, (inner) => {
         if (!validChatId(destination.chatId)) {

@@ -1,14 +1,15 @@
 import { randomUUID } from "node:crypto";
 import type { Database } from "node:sqlite";
 import { z as zod } from "zod";
-import { CONVERSATION_MODE, JOB_ERROR, JOB_STATUS, JOB_TYPE, MAX_GROUP_SIZE, MESSAGE_ROLE, MINUTE_MS, OUTBOX_STATE, RESULT } from "../constants.ts";
+import { CONVERSATION_MODE, INTENT, JOB_ERROR, JOB_STATUS, JOB_TYPE, MAX_GROUP_SIZE, MESSAGE_ROLE, MINUTE_MS, OUTBOX_STATE, RESULT } from "../constants.ts";
 import type { Delivery } from "../conversation/dispatcher.ts";
+import { acknowledgement, type Intent, nextState } from "../conversation/lifecycle.ts";
 import type { Task, validateResult } from "../conversation/processor.ts";
 import { audioSchema } from "../interactions.ts";
 import type { AdminPolicy } from "../preferences.ts";
 import type { Conversations } from "./conversations.ts";
 import { all, get, run } from "./database.ts";
-import { DELIVERY_COMPLETE, type Jobs } from "./jobs.ts";
+import { DELIVERY_COMPLETE, GROUP, type Jobs } from "./jobs.ts";
 import { atomic } from "./migrations.ts";
 import { type Conversation, conversationIdentity, type Job, jobRow, type Outbox, outboxRow } from "./models.ts";
 import type { reactionStore } from "./reactions.ts";
@@ -16,6 +17,8 @@ import type { AdminStore } from "./settings.ts";
 
 type Stores = { conversations: Conversations; jobs: Jobs; settings: AdminStore; reactions: ReturnType<typeof reactionStore> };
 export type QueueOptions = { botId: string; ownerId: string; policy: AdminPolicy; types: Task["type"][] };
+const deliveryIntent = zod.object({ intent: zod.enum(INTENT) });
+const CONFIRMED_REPLY = `SELECT 1 FROM jobs WHERE id=? AND ${DELIVERY_COMPLETE}`;
 const inputMessage = zod.object({ messageId: zod.string().min(1), text: zod.string(), date: zod.int() });
 const inline = zod.object({ inline_message_id: zod.string().min(1), result_id: zod.string().min(1) });
 const LEASE_MS = 5 * MINUTE_MS;
@@ -61,12 +64,6 @@ const GROUP_MESSAGES = `
   ORDER BY id LIMIT ?
 `;
 
-// Resolve only member rowids. NOT INDEXED keeps SQLite from scanning all jobs with a matching status.
-const GROUP = `rowid IN (
-  SELECT rowid FROM jobs WHERE id = ?
-  UNION ALL
-  SELECT rowid FROM jobs WHERE leader_id = ?
-)`;
 const START = `
   UPDATE jobs NOT INDEXED SET status = 'running', attempt = attempt + 1, lease_until = ?, updated_at = ?
   WHERE ${GROUP} AND status = 'queued'
@@ -99,8 +96,9 @@ const MARK_SENT = `
 
 function readTask(database: Database, job: Job, conversation: Conversation): Task | undefined {
   const { id, type } = job;
+  const attempt = job.attempt + 1;
   if (type === JOB_TYPE.TRANSCRIBE && conversation.mode === CONVERSATION_MODE.ORDINARY) {
-    return { id, type, conversation, audio: audioSchema.parse(job.payload) };
+    return { id, type, attempt, conversation, audio: audioSchema.parse(job.payload) };
   }
 
   const rows = all(database, GROUP_MESSAGES, conversation.id, id, MAX_GROUP_SIZE + 1);
@@ -108,11 +106,11 @@ function readTask(database: Database, job: Job, conversation: Conversation): Tas
   if (type === JOB_TYPE.INLINE && conversation.mode === CONVERSATION_MODE.INLINE) {
     const inlineId = inline.parse(job.payload).inline_message_id;
     if (messages.length === 1 && messages[0]?.messageId === inlineId) {
-      return { id, type, conversation, messages, inlineId };
+      return { id, type, attempt, conversation, messages, inlineId };
     }
   }
   if ((type === JOB_TYPE.ORDINARY && conversation.mode === CONVERSATION_MODE.ORDINARY) || (type === JOB_TYPE.BUSINESS && conversation.mode === CONVERSATION_MODE.BUSINESS)) {
-    return { id, type, conversation, messages };
+    return { id, type, attempt, conversation, messages };
   }
   return undefined;
 }
@@ -132,6 +130,31 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
 
     const access = settings.getSettings(chat.id);
     return chat.scope_id === ownerId && !access?.owner_pause && access?.allow_auto !== false;
+  }
+
+  function runningJob(task: Task) {
+    const job = jobs.getJob(task.id);
+    if (job?.status !== JOB_STATUS.RUNNING || job.attempt !== task.attempt || job.type !== task.type) {
+      return undefined;
+    }
+    return job.conversation_id === task.conversation.id && job.generation === task.conversation.generation ? job : undefined;
+  }
+
+  function canProcess(job: Job, chat: Conversation, now: number) {
+    return chat.generation === job.generation && authorized(chat, now);
+  }
+
+  function isCurrent(task: Task, now: number) {
+    const job = runningJob(task);
+    if (!job) {
+      return false;
+    }
+    return canProcess(job, conversations.conversation(job.conversation_id), now);
+  }
+
+  function transition(chat: Conversation, intent: Intent, now: number) {
+    const state = nextState(chat.state, intent);
+    return state === chat.state ? chat : conversations.setConversationState(chat.id, state, chat.manual_until, now);
   }
 
   function reactionRate() {
@@ -182,19 +205,28 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
         return { skip: true };
       }
       run(database, START, now + LEASE_MS, now, job.id, job.id);
+      const ending = acknowledgement(task);
+      if (ending) {
+        transition(chat, ending, now);
+        ready(job.id, RESULT.NONE, now);
+        return { skip: true };
+      }
+      if (task.type === JOB_TYPE.BUSINESS || task.type === JOB_TYPE.ORDINARY) {
+        task.conversation = transition(chat, INTENT.CONTINUE, now);
+      }
       return { task };
     });
   }
 
   function complete(task: Task, result: ReturnType<typeof validateResult> | undefined, now: number, cancelled = false) {
     atomic(database, () => {
-      const job = jobs.getJob(task.id);
-      if (job?.status !== JOB_STATUS.RUNNING) {
+      const job = runningJob(task);
+      if (!job) {
         return;
       }
 
       const chat = conversations.conversation(job.conversation_id);
-      if (cancelled || chat.generation !== job.generation || !authorized(chat, now)) {
+      if (cancelled || !canProcess(job, chat, now)) {
         finish(job.id, now);
         return;
       }
@@ -233,6 +265,16 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
       // ready + none/handoff is terminal. Only ready + reply may enter the dispatcher.
       const outcome = !part && result.kind === RESULT.REPLY ? RESULT.NONE : result.kind;
       ready(job.id, outcome, now);
+      if (outcome === RESULT.HANDOFF && task.type === JOB_TYPE.BUSINESS) {
+        conversations.pauseBusiness(chat.id, now);
+      }
+      if (result.intent && (task.type === JOB_TYPE.BUSINESS || task.type === JOB_TYPE.ORDINARY)) {
+        if (outcome === RESULT.REPLY) {
+          run(database, "UPDATE jobs SET payload=json_set(payload, '$.intent', ?) WHERE id=?", result.intent, job.id);
+        } else if (result.kind === RESULT.NONE) {
+          transition(chat, result.intent, now);
+        }
+      }
     });
   }
 
@@ -327,6 +369,14 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
         }
 
         const next = nextPart(id);
+        // Optional reactions cannot delay or undo a confirmed final text.
+        const finalText = !part.destination.reactionTo && (!next || next.destination.reactionTo);
+        if (current && (finalText || !next)) {
+          const decision = deliveryIntent.safeParse(job.payload);
+          if (decision.success && get(database, CONFIRMED_REPLY, id) && authorized(chat, now)) {
+            transition(chat, decision.data.intent, now);
+          }
+        }
         if (!current || !next) {
           finish(id, now);
           return;
@@ -357,5 +407,5 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
     });
   }
 
-  return { reserve, complete, takePart, delivered };
+  return { isCurrent, reserve, complete, takePart, delivered };
 }

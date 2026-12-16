@@ -154,7 +154,7 @@ iigorbot/
 - [x] Ordinary, Business and Inline modes
 - [x] `/start`, `/settings`, `/transcribe` and memory management
 - [x] Job queue, message grouping and sequential delivery
-- [ ] Conversation lifecycle, typing and manual control
+- [x] Conversation lifecycle, typing and manual control
 - [ ] Job recovery and error notifications
 
 ### 03 · AI & Tools

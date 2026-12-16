@@ -88,9 +88,10 @@ export function eventStore(database: Database, conversations: Conversations, job
       const newMessage = event.kind === EVENT.BUSINESS && event.direction === MESSAGE_DIRECTION.INCOMING && !event.edited;
       const canReply = connection.enabled && connection.rights.can_reply === true;
 
-      if (newMessage && canReply) {
+      const manual = event.kind === EVENT.BUSINESS && event.direction === MESSAGE_DIRECTION.MANUAL && !event.edited;
+      if ((newMessage || manual) && canReply) {
         chat ??= conversations.createConversation(event.identity, now);
-        if (event.displayName) {
+        if (newMessage && event.displayName) {
           run(database, "UPDATE conversations SET display_name = ? WHERE id = ?", event.displayName, chat.id);
         }
       }
@@ -114,8 +115,8 @@ export function eventStore(database: Database, conversations: Conversations, job
         return;
       }
       if (event.direction === MESSAGE_DIRECTION.MANUAL) {
-        if (run(database, RECORD_MANUAL_REPLY, chat.id, event.messageId).changes) {
-          conversations.invalidateConversation(chat.id, now);
+        if (!event.edited && run(database, RECORD_MANUAL_REPLY, chat.id, event.messageId).changes) {
+          conversations.pauseBusiness(chat.id, now, event.date);
         }
         return;
       }
@@ -130,11 +131,12 @@ export function eventStore(database: Database, conversations: Conversations, job
         }
         return;
       }
-      if (!settings.businessAuthorized(chat, connection, event.ownerId)) {
+      if ((chat.manual_until ?? 0) > Math.min(now, event.date) || !settings.businessAuthorized(chat, connection, event.ownerId)) {
         run(database, "INSERT OR IGNORE INTO message_tombstones (conversation_id, message_id) VALUES (?, ?)", chat.id, event.messageId);
         return;
       }
       if (!event.content?.trim()) {
+        jobs.sealGroup(chat);
         return;
       }
       jobs.queueIncoming(chat, event.messageId, event.content, update, event.date, now);

@@ -25,7 +25,7 @@ const FIND_REACTION_SOURCE = `
   LEFT JOIN reaction_decisions decision ON decision.job_id = j.id
   LEFT JOIN chat_settings settings ON settings.conversation_id = c.id
   WHERE c.bot_id = ? AND c.mode = ? AND c.connection_id = '' AND c.scope_id = ?
-    AND c.generation = ? AND j.type = ? AND j.status IN (?, ?, ?)
+    AND COALESCE(c.manual_until, 0) <= ? AND c.generation = ? AND j.type = ? AND j.status IN (?, ?, ?)
     AND (j.outcome IS NULL OR j.outcome = 'reply')
 `;
 
@@ -34,7 +34,8 @@ function eligibleSource(database: Database, identity: ConversationIdentity, mess
     return undefined;
   }
 
-  const row = get(database, FIND_REACTION_SOURCE, messageId, MESSAGE_ROLE.USER, identity.bot_id, CONVERSATION_MODE.ORDINARY, identity.scope_id, generation, JOB_TYPE.ORDINARY, ...REACTABLE_STATUSES);
+  const source = [messageId, MESSAGE_ROLE.USER, identity.bot_id, CONVERSATION_MODE.ORDINARY, identity.scope_id];
+  const row = get(database, FIND_REACTION_SOURCE, ...source, Date.now(), generation, JOB_TYPE.ORDINARY, ...REACTABLE_STATUSES);
 
   return row && sourceSchema.parse(row);
 }

@@ -7,10 +7,12 @@ export const POLLING_RECOVERY_MS = 5 * DAY_MS;
 export const DEFAULT_REACTIONS_ENABLED = true;
 export const MAX_INTERACTIONS = 10;
 export const DEFAULT_REACTION_PROBABILITY = 0.7;
+export const DEFAULT_MANUAL_PAUSE_MS = 5 * MINUTE_MS;
 export const DIALOG_PAGE_SIZE = 6;
 
 export const CONVERSATION_MODE = { ORDINARY: "ordinary", BUSINESS: "business", INLINE: "inline" } as const;
 export const CONVERSATION_STATE = { IDLE: "idle", ACTIVE: "active", WINDING_DOWN: "winding_down", CLOSED: "closed" } as const;
+export const INTENT = { CONTINUE: "continue", WIND_DOWN: "wind_down", CLOSE: "close" } as const;
 export const MESSAGE_ROLE = { USER: "user", ASSISTANT: "assistant", SYSTEM: "system", TOOL: "tool" } as const;
 export const MESSAGE_DIRECTION = { INCOMING: "incoming", MANUAL: "manual", BOT: "bot" } as const;
 

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Database } from "node:sqlite";
-import { CONVERSATION_MODE, MAX_INTERACTIONS } from "../constants.ts";
+import { CONVERSATION_MODE, DEFAULT_MANUAL_PAUSE_MS, MAX_INTERACTIONS } from "../constants.ts";
 import { all, get, run } from "./database.ts";
 import { DELIVERY_COMPLETE } from "./jobs.ts";
 import { atomic } from "./migrations.ts";
@@ -104,7 +104,7 @@ const RECENT_INTERACTIONS = `
   ORDER BY created_at, id
 `;
 
-export function conversationStore(database: Database, maxInteractions: number) {
+export function conversationStore(database: Database, maxInteractions: number, manualPauseMs = DEFAULT_MANUAL_PAUSE_MS) {
   function getConversation(identity: ConversationIdentity) {
     const validated = conversationIdentity.parse(identity);
     const row = get(database, FIND_CONVERSATION, validated.bot_id, validated.mode, validated.connection_id, validated.scope_id);
@@ -142,6 +142,16 @@ export function conversationStore(database: Database, maxInteractions: number) {
     run(database, CANCEL_OLD_JOBS, now, id, conversation.generation);
 
     return conversation;
+  }
+
+  function pauseBusiness(id: string, now: number, eventAt = now) {
+    const chat = conversation(id);
+    const until = Math.min(eventAt, now) + manualPauseMs;
+    if (chat.mode !== CONVERSATION_MODE.BUSINESS || until <= now || until < (chat.manual_until ?? 0)) {
+      return;
+    }
+    invalidateConversation(id, now);
+    setConversationState(id, chat.state, until, now);
   }
 
   function incrementGeneration(id: string, now = Date.now()) {
@@ -200,6 +210,7 @@ export function conversationStore(database: Database, maxInteractions: number) {
     conversation,
     setConversationState,
     invalidateConversation,
+    pauseBusiness,
     incrementGeneration,
     clearInlineQueries,
     eraseHistory,

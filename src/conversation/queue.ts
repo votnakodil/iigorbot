@@ -2,6 +2,7 @@ import { JOB_TYPE } from "../constants.ts";
 import type { AdminPolicy } from "../preferences.ts";
 import type { Outbox, Storage } from "../storage/index.ts";
 import type { TelegramTransport } from "../telegram/api.ts";
+import { typingController } from "../telegram/typing.ts";
 import { dispatch } from "./dispatcher.ts";
 import { type Processor, type Processors, type Task, validateResult } from "./processor.ts";
 
@@ -25,6 +26,7 @@ export function startQueue(options: Options) {
   const { storage, transport, processors, maxHeavyOperations, signal, now } = options;
   const types = Object.values(JOB_TYPE).filter((type) => typeof processors[type] === "function");
   const queue = storage.queue({ ...options, types });
+  const typing = typingController(transport, now, queue.isCurrent, maxHeavyOperations);
   const active = new Map<string, Promise<void>>();
   const processing = new Map<string, { task: Task; controller: AbortController }>();
   const shutdown = new AbortController();
@@ -66,6 +68,7 @@ export function startQueue(options: Options) {
     const controller = new AbortController();
     processing.set(task.conversation.id, { task, controller });
     const abort = AbortSignal.any([controller.signal, shutdown.signal]);
+    const stopTyping = typing(task, abort);
     let result: ReturnType<typeof validateResult> | undefined;
 
     try {
@@ -75,6 +78,8 @@ export function startQueue(options: Options) {
       }
     } catch {
       // Never persist exception messages or rejected model output.
+    } finally {
+      stopTyping();
     }
     queue.complete(task, result, now(), abort.aborted);
   }
@@ -88,7 +93,7 @@ export function startQueue(options: Options) {
     scheduled = undefined;
     try {
       for (const { task, controller } of processing.values()) {
-        if (storage.getConversation(task.conversation)?.generation !== task.conversation.generation) {
+        if (!controller.signal.aborted && !queue.isCurrent(task, now())) {
           controller.abort();
         }
       }

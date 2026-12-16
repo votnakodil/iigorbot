@@ -260,7 +260,7 @@ export function settingsStore(database: Database, conversations: Conversations, 
 
     const connection = getBusinessConnection(identity.bot_id, identity.connection_id);
     const chat = conversations.getConversation(identity);
-    if (!connection || !chat || !businessAuthorized(chat, connection, ownerId)) {
+    if (!connection || !chat || (chat.manual_until ?? 0) > now || !businessAuthorized(chat, connection, ownerId)) {
       return false;
     }
 
@@ -313,6 +313,7 @@ export function settingsStore(database: Database, conversations: Conversations, 
 
   return {
     ...commandStore(database, jobs),
+    sealGroup: jobs.sealGroup,
     incrementGeneration: conversations.invalidateConversation,
     createConversation: conversations.createConversation,
     getConversation: conversations.getConversation,

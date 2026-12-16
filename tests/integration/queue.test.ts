@@ -11,7 +11,7 @@ import { startQueue } from "../../src/conversation/queue.ts";
 import { DEFAULT_POLICY } from "../../src/preferences.ts";
 import { type ConversationIdentity, Storage } from "../../src/storage/index.ts";
 import { migrate, migrations } from "../../src/storage/migrations.ts";
-import { createTelegramTransport, type TelegramTransport } from "../../src/telegram/api.ts";
+import { createTelegramTransport, DeliveryRefusal, type TelegramTransport } from "../../src/telegram/api.ts";
 import { normalizeBatch } from "../../src/telegram/normalize.ts";
 import { validEnvironment } from "../config-fixture.ts";
 
@@ -195,6 +195,7 @@ test.each([1, 2])("limits processors to %i while accepting new work and releasin
   launch(processor, limit);
   await vi.advanceTimersByTimeAsync(1010);
   expect(processor).toHaveBeenCalledTimes(limit);
+  await vi.advanceTimersByTimeAsync(4000);
   commit([businessMessage()]);
   expect(storage.history(chat({ ...ordinary, mode: "business", connection_id: "biz", scope_id: "200" }))).toHaveLength(2);
   await vi.advanceTimersByTimeAsync(1010);
@@ -515,7 +516,7 @@ test("gateway keeps polling and serving commands and inline queries during infer
     .mockResolvedValueOnce([message(1)])
     .mockReturnValueOnce(first.promise)
     .mockReturnValue(pending.promise);
-  const environment = { ...validEnvironment, TELEGRAM_OWNER_USER_ID: "100", SQLITE_PATH: path, CONVERSATION_MERGE_WINDOW_MS: "10" };
+  const environment = { ...validEnvironment, TELEGRAM_OWNER_USER_ID: "100", SQLITE_PATH: path, CONVERSATION_MERGE_WINDOW_MS: "10", CONVERSATION_MERGE_MAX_WAIT_MS: "10" };
   const running = runApplication({
     environment,
     signal: controller.signal,
@@ -906,4 +907,480 @@ test("invalid text destination stops subsequent parts without declaring success"
   expect(queue.takePart(DELIVERY_TIME + 501, []).part).toBeUndefined();
   expect(storage.getJob(task.id)?.status).toBe("cancelled");
   expect(storage.getOutbox(task.id).map((row) => row.state)).toEqual(["sent", "cancelled", "cancelled"]);
+});
+
+function peerText(text: string) {
+  const update = businessMessage();
+  update.business_message.text = text;
+  update.business_message.date = Math.floor(Date.now() / 1000);
+  return update;
+}
+
+test("business acknowledgements wind down, close and stay silent until a real question", async () => {
+  const identity = business();
+  const state = () => storage.getConversation(identity)?.state;
+  expect(state()).toBe("idle");
+  const first = reserve();
+  expect(state()).toBe("active");
+  storage.queue(options).complete(first, validateResult(first, { kind: "none" }), base + 1000);
+  const processor = vi.fn<Processor>(async () => ({ kind: "none" }));
+  const sendTyping = vi.fn();
+  launch(processor, 1, { ...idle, sendTyping });
+  for (const [text, expected] of [
+    ["Спасибо!", "winding_down"],
+    ["Хорошо, понял", "closed"],
+    ["До свидания.", "closed"],
+  ] as const) {
+    commit([peerText(text)]);
+    await vi.advanceTimersByTimeAsync(1010);
+    expect(state()).toBe(expected);
+  }
+  await vi.advanceTimersByTimeAsync(DAY_MS);
+  expect(processor).not.toHaveBeenCalled();
+  expect(sendTyping).not.toHaveBeenCalled();
+  commit([peerText("Спасибо, а как это настроить?")]);
+  await vi.advanceTimersByTimeAsync(1010);
+  expect(processor).toHaveBeenCalledOnce();
+  expect(state()).toBe("active");
+  expect(sendTyping).not.toHaveBeenCalled();
+});
+
+test("ordinary requests reopen, validate intent and preserve state across restart", () => {
+  incoming(1);
+  const task = reserve();
+  expect(() => validateResult(task, { kind: "none", intent: "invalid" })).toThrow();
+  expect(() => validateResult(task, { kind: "handoff", intent: "close" })).toThrow();
+  storage.queue(options).complete(task, validateResult(task, { kind: "none", intent: "wind_down" }), base + 1000);
+  restart();
+  expect(storage.getConversation(ordinary)?.state).toBe("winding_down");
+  commit([message(2, "Хорошо, понял. А ещё вопрос")]);
+  const second = reserve();
+  expect(second.conversation.state).toBe("active");
+  storage.queue(options).complete(second, validateResult(second, { kind: "none", intent: "close" }), base + 1000);
+  expect(storage.getConversation(ordinary)?.state).toBe("closed");
+  commit([message(3, "Спасибо!")]);
+  expect(reserve().conversation.state).toBe("active");
+});
+
+test.each(["confirmed", "uncertain", "refused"] as const)("deferred close across restart with final delivery %s", (state) => {
+  const identity = business();
+  const task = reserve();
+  const output = validateResult(task, { kind: "reply", texts: ["one", "two"], intent: "close" });
+  storage.queue(options).complete(task, output, base + 1000);
+  restart();
+  const queue = storage.queue(options);
+  const first = queue.takePart(base + 1000, []).part;
+  if (!first) {
+    throw new Error("missing first");
+  }
+  queue.delivered(first, { state: "confirmed", messageId: "22", text: "one" }, base + 1000);
+  expect(storage.getConversation(identity)?.state).toBe("active");
+  commit([peerText("Next question")]);
+  const second = queue.takePart(base + 2000, []).part;
+  if (!second) {
+    throw new Error("missing second");
+  }
+  queue.delivered(second, { state, messageId: "23", text: "two" }, base + 2000);
+  expect(storage.getConversation(identity)?.state).toBe(state === "confirmed" ? "closed" : "active");
+  expect(storage.getOutbox(task.id)[0]?.state).toBe("sent");
+  if (state === "confirmed") {
+    expect(reserve(3000)).toMatchObject({ messages: [{ text: "Next question" }], conversation: { state: "active" } });
+  }
+});
+
+test("manual pause survives restart, rejects replay and late inputs and isolates connections", () => {
+  const identity = business();
+  const other = business(200, "other");
+  const manual = businessMessage(200, "biz", owner);
+  commit([manual]);
+  restart();
+  const paused = { generation: 1, manual_until: base + 300000 };
+  expect(storage.getConversation(identity)).toMatchObject(paused);
+  expect(storage.getConversation(other)).toMatchObject({ generation: 0, manual_until: null });
+  expect(storage.businessReplyAllowed(identity, "100", base)).toBe(false);
+  vi.setSystemTime(base + 90000);
+  const ignored = peerText("ignored");
+  commit([{ ...manual, update_id: ++sequence }]);
+  commit([{ ...ignored, update_id: ++sequence }]);
+  expect(storage.getConversation(identity)).toMatchObject(paused);
+  vi.setSystemTime(base + 301000);
+  commit([{ ...ignored, update_id: ++sequence }, businessMessage(200, "biz", owner), businessMessage()]);
+  expect(storage.history(chat(identity))).toHaveLength(1);
+  expect(storage.getConversation(identity)).toMatchObject(paused);
+  const sibling = reserve(301000);
+  expect(sibling.conversation.id).toBe(chat(other));
+  const queue = storage.queue(options);
+  queue.complete(sibling, validateResult(sibling, { kind: "none" }), Date.now());
+  expect(queue.reserve(Date.now(), []).task).toBeUndefined();
+  commit([peerText("new")]);
+  expect(reserve(302000)).toMatchObject({ messages: [{ text: "new" }] });
+});
+
+test.each(["pause", "deny"])("temporary expiry respects persistent %s", (mode) => {
+  const identity = business();
+  commit([businessMessage(200, "biz", owner)]);
+  storage.saveSettings({ conversation_id: chat(identity), owner_pause: mode === "pause", allow_auto: mode !== "deny", tool_policy: policy.tools, style: {}, retention: {} });
+  vi.setSystemTime(base + 301000);
+  commit([peerText("blocked")]);
+  expect(storage.history(chat(identity))).toHaveLength(1);
+  expect(storage.queue(options).reserve(base + 302000, []).task).toBeUndefined();
+});
+
+test("business handoff preserves outcome and cancels waiting work with configured pause", () => {
+  storage.close();
+  storage = Storage.open(path, 10, { mergeWindowMs: 1000, mergeMaxWaitMs: 5000, manualPauseMs: 60000 });
+  const identity = business();
+  const task = reserve();
+  vi.setSystemTime(base + 6000);
+  const next = peerText("follow-up");
+  commit([next]);
+  storage.queue(options).complete(task, validateResult(task, { kind: "handoff" }), Date.now());
+  expect(storage.getConversation(identity)).toMatchObject({ generation: 1, manual_until: base + 66000 });
+  expect(storage.getJob(task.id)).toMatchObject({ status: "ready", outcome: "handoff" });
+  expect(storage.getJob(JSON.stringify([chat(identity), String(next.business_message.message_id)]))?.status).toBe("cancelled");
+  expect(storage.getOutbox(task.id)).toEqual([]);
+  expect(storage.claimOrdinaryReaction(identity, "2", 0)).toBe(false);
+});
+
+test("old attempt cannot write after a durable regroup, even within the same generation", () => {
+  incoming(1);
+  expect(storage.reactionDecision(ordinary, "1", 0, 0)).toBe(false);
+  const old = reserve();
+  incoming(2, 1100);
+  restart();
+  const current = reserve(2100);
+  expect(current).toMatchObject({ id: old.id, attempt: 2, messages: [{ messageId: "1" }, { messageId: "2" }] });
+  expect(storage.reactionDecision(ordinary, "1", 0, 1)).toBe(false);
+  const queue = storage.queue(options);
+  queue.complete(old, validateResult(old, { kind: "none", intent: "close" }), base + 2100);
+  prepare(old, ["obsolete"], 2100);
+  expect(storage.getOutbox(old.id)).toEqual([]);
+  expect(storage.getConversation(ordinary)?.state).toBe("active");
+  expect(queue.isCurrent(current, base + 2100)).toBe(true);
+  prepare(current, ["valid"], 2100);
+  expect(storage.getOutbox(old.id).map((part) => part.content)).toEqual(["valid"]);
+});
+
+test("regroup aborts once, stops typing, and waits for a processor ignoring abort", async () => {
+  incoming(1);
+  const first = Promise.withResolvers<void>();
+  const second = Promise.withResolvers<void>();
+  const sendTyping = vi.fn(async () => true);
+  const processor = vi.fn<Processor>(async (task) => {
+    if (task.attempt === 2) {
+      await second.promise;
+      return { kind: "none" };
+    }
+    await first.promise;
+    return { kind: "reply", texts: ["obsolete"] };
+  });
+  launch(processor, 2, { ...idle, sendTyping });
+  await vi.advanceTimersByTimeAsync(1600);
+  commit([message(2)]);
+  await vi.advanceTimersByTimeAsync(5000);
+  const aborted = processor.mock.calls[0]?.[1].aborted;
+  const count = processor.mock.calls.length;
+  first.resolve();
+  await vi.advanceTimersByTimeAsync(10);
+  commit([message(3)]);
+  await vi.advanceTimersByTimeAsync(10);
+  second.resolve();
+  await vi.advanceTimersByTimeAsync(10);
+  expect(aborted).toBe(true);
+  expect(count).toBe(1);
+  expect(sendTyping).toHaveBeenCalledOnce();
+  expect(processor.mock.calls[1]?.[0]).toMatchObject({ attempt: 2, messages: [{ text: "1" }, { text: "2" }] });
+  expect(storage.getOutbox(key(1))).toEqual([]);
+  expect(storage.getJob(key(3))?.status).toBe("queued");
+});
+
+test("second running attempt, command and direct reaction each prevent further regrouping", () => {
+  incoming(1);
+  const old = reserve();
+  incoming(2, 1100);
+  const current = reserve(2100);
+  incoming(3, 2200);
+  expect(current.id).toBe(old.id);
+  const queue = storage.queue(options);
+  expect(queue.isCurrent(current, Date.now())).toBe(true);
+  queue.complete(current, validateResult(current, { kind: "none" }), Date.now());
+  commit([message(4, "/settings"), message(5)]);
+  const separate = reserve(3200);
+  expect(separate).toMatchObject({ messages: [{ text: "3" }] });
+  queue.complete(separate, validateResult(separate, { kind: "none" }), base + 3200);
+  const last = reserve(3200);
+  expect(storage.reactionDecision(ordinary, "5", 0, 1)).toBe(true);
+  expect(storage.claimOrdinaryReaction(ordinary, "5", 0)).toBe(true);
+  incoming(6, 3300);
+  expect(queue.isCurrent(last, Date.now())).toBe(true);
+});
+
+test.each(["none", "handoff", "reply", "error"] as const)("ordinary typing starts after 500 ms and repeats every four seconds until %s", async (kind) => {
+  incoming(1);
+  const gate = Promise.withResolvers<void>();
+  let started = 0;
+  const times: number[] = [];
+  const sendTyping = vi.fn(async () => {
+    times.push(Date.now());
+    return true;
+  });
+  const sendMessage = vi.fn(async () => ({ message_id: 8, chat: { id: 100 }, text: "ok" }));
+  launch(
+    async () => {
+      started = Date.now();
+      await gate.promise;
+      if (kind === "error") {
+        throw new Error("failed");
+      }
+      if (kind === "reply") {
+        return { kind, texts: ["ok"] };
+      }
+      return { kind };
+    },
+    1,
+    { ...idle, sendTyping, sendMessage },
+  );
+  await vi.advanceTimersByTimeAsync(5600);
+  gate.resolve();
+  await vi.advanceTimersByTimeAsync(9000);
+  expect(times).toEqual([started + 500, started + 4500]);
+  expect(sendTyping).toHaveBeenCalledWith({ mode: "ordinary", chatId: "100" }, expect.anything());
+  expect(sendMessage).toHaveBeenCalledTimes(Number(kind === "reply"));
+  expect(storage.getConversation(ordinary)?.manual_until).toBeNull();
+  if (kind === "error") {
+    expect(storage.getJob(key(1))?.status).toBe("dead");
+  }
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test.each(["manual", "rights", "generation", "clear", "deny", "shutdown"] as const)("business typing and processor abort on %s", async (reason) => {
+  const identity = business();
+  const sendTyping = vi.fn(async () => true);
+  const processor = vi.fn<Processor>(async (_, signal) => {
+    await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+    return { kind: "reply", texts: ["old"], intent: "close" };
+  });
+  launch(processor, 1, { ...idle, sendTyping });
+  await vi.advanceTimersByTimeAsync(1600);
+  if (reason === "manual") {
+    commit([businessMessage(200, "biz", owner), peerText("ignored")]);
+  }
+  if (reason === "rights") {
+    commit([rights("biz", false)]);
+  }
+  if (reason === "generation") {
+    storage.incrementGeneration(chat(identity));
+  }
+  if (reason === "clear") {
+    storage.clearHistory(chat(identity));
+  }
+  if (reason === "deny") {
+    storage.saveSettings({ conversation_id: chat(identity), allow_auto: false, owner_pause: false, tool_policy: policy.tools, style: {}, retention: {} });
+  }
+  if (reason === "shutdown") {
+    await worker?.stop();
+  }
+  worker?.wake();
+  await vi.advanceTimersByTimeAsync(9000);
+  expect(sendTyping).toHaveBeenCalledExactlyOnceWith({ mode: "business", chatId: "200", connectionId: "biz" }, expect.anything());
+  expect(processor).toHaveBeenCalledOnce();
+  expect(processor.mock.calls[0]?.[1].aborted).toBe(true);
+  expect(storage.getConversation(identity)?.state).toBe("active");
+  expect(storage.getOutbox(JSON.stringify([chat(identity), "2"]))).toEqual([]);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test.each(["timeout", "429", "refused", "network"] as const)("typing %s does not interfere with confirmed replies", async (reason) => {
+  incoming(1);
+  const gate = Promise.withResolvers<void>();
+  let started = 0;
+  const times: number[] = [];
+  let timedOut = false;
+  const sendTyping = vi.fn(async (_, signal: AbortSignal) => {
+    times.push(Date.now());
+    if (reason === "timeout") {
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      timedOut = Date.now() === started + 3500;
+      return true;
+    }
+    if (reason === "network") {
+      throw new Error("unavailable");
+    }
+    throw new DeliveryRefusal(reason === "429" ? 7000 : undefined);
+  });
+  const sendMessage = vi.fn(async () => ({ message_id: 8, chat: { id: 100 }, text: "ok" }));
+  launch(
+    async () => {
+      started = Date.now();
+      await gate.promise;
+      return { kind: "reply", texts: ["ok"] };
+    },
+    1,
+    { ...idle, sendTyping, sendMessage },
+  );
+  await vi.advanceTimersByTimeAsync(9000);
+  gate.resolve();
+  await vi.advanceTimersByTimeAsync(10000);
+  expect(times).toEqual(reason === "429" ? [started + 500, started + 7500] : [started + 500]);
+  expect(timedOut).toBe(reason === "timeout");
+  expect(sendMessage).toHaveBeenCalledOnce();
+  expect(storage.getJob(key(1))?.status).toBe("sent");
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test("grammY sends only valid private typing actions with the matching business connection", async () => {
+  const calls: unknown[] = [];
+  const transport = createTelegramTransport(validEnvironment.TELEGRAM_BOT_TOKEN, async (url, init) => {
+    calls.push([String(url).split("/").at(-1), JSON.parse((init as { body: string }).body)]);
+    return Response.json({ ok: true, result: true });
+  });
+  await transport.sendTyping({ mode: "ordinary", chatId: "100" }, signal);
+  await transport.sendTyping({ mode: "business", chatId: "200", connectionId: "biz" }, signal);
+  await expect(transport.sendTyping({ mode: "ordinary", chatId: "-1" }, signal)).rejects.toThrow();
+  await expect(transport.sendTyping({ mode: "business", chatId: "200", connectionId: "" }, signal)).rejects.toThrow();
+  expect(calls).toEqual([
+    ["sendChatAction", { chat_id: "100", action: "typing" }],
+    ["sendChatAction", { chat_id: "200", action: "typing", business_connection_id: "biz" }],
+  ]);
+});
+
+test("slow Inline generation and an instant ordinary response never type", async () => {
+  const [query] = commit([{ update_id: ++sequence, inline_query: { id: "q", from: owner, query: "query" } }]);
+  if (query?.effect?.kind !== "inline_query") {
+    throw new Error("missing query");
+  }
+  commit([{ update_id: ++sequence, chosen_inline_result: { from: owner, result_id: query.effect.resultId, inline_message_id: "target", query: "query" } }, message(3)]);
+  const sendTyping = vi.fn();
+  const processor = vi.fn<Processor>(async (task) => {
+    if (task.type === "inline_text") {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+    return { kind: "none" };
+  });
+  launch(processor, 2, { ...idle, sendTyping });
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(processor).toHaveBeenCalledTimes(2);
+  expect(sendTyping).not.toHaveBeenCalled();
+});
+
+test("an uncooperative typing transport cannot hold the heavy slot or overlap another pulse", async () => {
+  incoming(1);
+  const pending = Promise.withResolvers<boolean>();
+  const sendTyping = vi.fn(() => pending.promise);
+  const processor = vi.fn<Processor>(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 6000));
+    return { kind: "none" };
+  });
+  launch(processor, 1, { ...idle, sendTyping });
+  await vi.advanceTimersByTimeAsync(7100);
+  commit([message(2)]);
+  await vi.advanceTimersByTimeAsync(8000);
+  pending.resolve(true);
+  await worker?.stop();
+  expect(processor).toHaveBeenCalledTimes(2);
+  expect(sendTyping).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test("a business command separates groups and mixed acknowledgements never hide a question", () => {
+  const identity = business();
+  const first = reserve();
+  const queue = storage.queue(options);
+  queue.complete(first, validateResult(first, { kind: "none", intent: "close" }), base + 1000);
+  vi.setSystemTime(base + 1500);
+  commit([peerText("Спасибо!"), peerText("/settings"), peerText("Спасибо!"), peerText("Хорошо, понял. А ещё вопрос")]);
+  expect(queue.reserve(base + 2500, []).skip).toBe(true);
+  expect(storage.getConversation(identity)?.state).toBe("closed");
+  expect(reserve(2500)).toMatchObject({ messages: [{ text: "Спасибо!" }, { text: "Хорошо, понял. А ещё вопрос" }], conversation: { state: "active" } });
+});
+
+test("manual intervention before discovery prevents immediate global processing", () => {
+  commit([rights("biz", true), businessMessage(200, "biz", owner)]);
+  const identity = { ...ordinary, mode: "business", scope_id: "200", connection_id: "biz" } as const;
+  const id = chat(identity);
+  storage.saveSettings({ conversation_id: id, allow_auto: true, owner_pause: false, tool_policy: policy.tools, style: {}, retention: {} });
+  commit([peerText("ignore")]);
+  expect(storage.history(id)).toEqual([]);
+  expect(storage.getConversation(identity)?.manual_until).toBe(base + 300000);
+});
+
+test("pending close is ignored after a manual reply even on late confirmation", () => {
+  const identity = business();
+  const task = reserve();
+  const queue = storage.queue(options);
+  queue.complete(task, validateResult(task, { kind: "reply", texts: ["done"], intent: "close" }), base + 1000);
+  const part = take();
+  commit([businessMessage(200, "biz", owner)]);
+  queue.delivered(part, CONFIRMED, DELIVERY_TIME);
+  expect(storage.getJob(task.id)?.status).toBe("sent");
+  expect(storage.getConversation(identity)).toMatchObject({ generation: 1, state: "active" });
+});
+
+test("blocked ordinary processing cannot be regrouped or claimed directly", () => {
+  incoming(1);
+  const task = reserve();
+  storage.saveSettings({ conversation_id: chat(), allow_auto: false, owner_pause: false, tool_policy: policy.tools, style: {}, retention: {} });
+  incoming(2, 1100);
+  expect(storage.getJob(task.id)?.status).toBe("running");
+  expect(storage.queue(options).isCurrent(task, Date.now())).toBe(false);
+  storage.saveSettings({ conversation_id: chat(), allow_auto: true, owner_pause: false, tool_policy: policy.tools, style: {}, retention: {} });
+  expect(storage.reactionDecision(ordinary, "2", 0, 1)).toBe(true);
+  storage.setConversationState(chat(), "active", base + 6000);
+  expect(storage.claimOrdinaryReaction(ordinary, "2", 0)).toBe(false);
+});
+
+test("a delayed business message beyond the reply window never restarts an active attempt", () => {
+  business();
+  const task = reserve();
+  const late = businessMessage();
+  late.business_message.date -= DAY_MS / 1000;
+  vi.setSystemTime(base + 1100);
+  commit([late]);
+  expect(storage.getJob(task.id)?.status).toBe("running");
+  expect(storage.queue(options).isCurrent(task, Date.now())).toBe(true);
+});
+
+test("typing rate limit carries over to the next task and a false result stops refreshes", async () => {
+  incoming(1);
+  const times: number[] = [];
+  const sendTyping = async () => {
+    times.push(Date.now());
+    if (times.length === 1) {
+      throw new DeliveryRefusal(8000);
+    }
+    return false;
+  };
+  launch(
+    async (task) => {
+      await new Promise((resolve) => setTimeout(resolve, task.id === key(1) ? 1000 : 15000));
+      return { kind: "none" };
+    },
+    1,
+    { ...idle, sendTyping },
+  );
+  await vi.advanceTimersByTimeAsync(2100);
+  commit([message(2)]);
+  await vi.advanceTimersByTimeAsync(20000);
+  expect(times).toHaveLength(2);
+  expect(times[1]).toBe(Number(times[0]) + 8000);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test.each([true, false])("reaction-only intent requires all receipts, missing first source: %s", (missing) => {
+  commit([message(1), message(2)]);
+  const task = reserve();
+  const reactions = ["1", "2"].map((messageId) => ({ messageId, emoji: "👍" }));
+  const queue = storage.queue(options);
+  queue.complete(task, validateResult(task, { kind: "reply", reactions, intent: "close" }), DELIVERY_TIME);
+  if (missing) {
+    using database = new Database(path);
+    database.prepare("DELETE FROM messages WHERE conversation_id=? AND source_message_id='1'").run(chat());
+    expect(queue.takePart(DELIVERY_TIME, []).skip).toBe(true);
+  } else {
+    queue.delivered(take(), { state: "confirmed", messageId: null }, DELIVERY_TIME);
+  }
+  expect(storage.getConversation(ordinary)?.state).toBe("active");
+  queue.delivered(take(), { state: "confirmed", messageId: null }, DELIVERY_TIME);
+  expect(storage.getJob(task.id)?.status).toBe(missing ? "cancelled" : "sent");
+  expect(storage.getConversation(ordinary)?.state).toBe(missing ? "active" : "closed");
 });

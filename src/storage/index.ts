@@ -19,6 +19,8 @@ export type AdminHandler<Action> = (store: AdminStore, botId: string, now: numbe
 
 export type { Conversation, ConversationIdentity, Job, MessageInput, Outbox, Settings, UpdateInput } from "./models.ts";
 
+type ConversationOptions = typeof MERGE_DEFAULTS & { manualPauseMs?: number };
+
 type BatchItem<Action> = {
   update: UpdateInput;
   jobs: readonly Job[];
@@ -90,10 +92,10 @@ export class Storage {
 
   #backingUp = false;
 
-  private constructor(database: Database, maxInteractions: number, merge: typeof MERGE_DEFAULTS) {
+  private constructor(database: Database, maxInteractions: number, merge: ConversationOptions) {
     this.#database = database;
 
-    this.#conversations = conversationStore(database, maxInteractions);
+    this.#conversations = conversationStore(database, maxInteractions, merge.manualPauseMs);
     this.getConversation = this.#conversations.getConversation;
     this.createConversation = this.#conversations.createConversation;
     this.setConversationState = this.#conversations.setConversationState;
@@ -131,7 +133,7 @@ export class Storage {
     this.claimOrdinaryReaction = this.#reactions.claimOrdinaryReaction;
   }
 
-  static open(path: string, maxInteractions = MAX_INTERACTIONS, merge = MERGE_DEFAULTS): Storage {
+  static open(path: string, maxInteractions = MAX_INTERACTIONS, merge: ConversationOptions = MERGE_DEFAULTS): Storage {
     if (!Number.isSafeInteger(maxInteractions) || maxInteractions < 1 || maxInteractions > MAX_INTERACTIONS) {
       throw new Error("Invalid interaction limit");
     }
