@@ -67,7 +67,7 @@ const replySchema = zod.object({
   audio: mediaSchema.optional(),
   business_connection_id: connection.optional(),
 });
-const connectionSchema = zod.object({
+export const connectionSchema = zod.object({
   id: connection,
   user,
   is_enabled: zod.boolean(),

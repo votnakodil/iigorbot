@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Database } from "node:sqlite";
 import { z as zod } from "zod";
-import { CONVERSATION_MODE, INTENT, JOB_ERROR, JOB_STATUS, JOB_TYPE, MAX_GROUP_SIZE, MESSAGE_ROLE, MINUTE_MS, OUTBOX_STATE, RESULT } from "../constants.ts";
+import { CONVERSATION_MODE, INTENT, JOB_ERROR, JOB_STATUS, JOB_TYPE, MAX_ATTEMPTS, MAX_GROUP_SIZE, MESSAGE_ROLE, OUTBOX_STATE, PROCESSOR_TIMEOUT_MS, RESULT, RETRY_DELAYS } from "../constants.ts";
 import type { Delivery } from "../conversation/dispatcher.ts";
 import { acknowledgement, type Intent, nextState } from "../conversation/lifecycle.ts";
 import type { Task, validateResult } from "../conversation/processor.ts";
@@ -9,19 +9,20 @@ import { audioSchema } from "../interactions.ts";
 import type { AdminPolicy } from "../preferences.ts";
 import type { Conversations } from "./conversations.ts";
 import { all, get, run } from "./database.ts";
-import { DELIVERY_COMPLETE, GROUP, type Jobs } from "./jobs.ts";
+import { DELIVERY_COMPLETE, GROUP, HAS_OUTPUT, type Jobs } from "./jobs.ts";
 import { atomic } from "./migrations.ts";
 import { type Conversation, conversationIdentity, type Job, jobRow, type Outbox, outboxRow } from "./models.ts";
+import { notificationStore } from "./notifications.ts";
 import type { reactionStore } from "./reactions.ts";
 import type { AdminStore } from "./settings.ts";
 
 type Stores = { conversations: Conversations; jobs: Jobs; settings: AdminStore; reactions: ReturnType<typeof reactionStore> };
-export type QueueOptions = { botId: string; ownerId: string; policy: AdminPolicy; types: Task["type"][] };
+export type QueueOptions = { processorTimeoutMs?: number | undefined; log?: (event: string) => void; botId: string; ownerId: string; policy: AdminPolicy; types: Task["type"][] };
 const deliveryIntent = zod.object({ intent: zod.enum(INTENT) });
 const CONFIRMED_REPLY = `SELECT 1 FROM jobs WHERE id=? AND ${DELIVERY_COMPLETE}`;
 const inputMessage = zod.object({ messageId: zod.string().min(1), text: zod.string(), date: zod.int() });
 const inline = zod.object({ inline_message_id: zod.string().min(1), result_id: zod.string().min(1) });
-const LEASE_MS = 5 * MINUTE_MS;
+
 const MIN_DELIVERY_DELAY_MS = 300;
 const MAX_DELIVERY_DELAY_MS = 2000;
 const DELIVERY_DELAY_PER_CHARACTER_MS = 12;
@@ -36,7 +37,7 @@ const NEXT_JOB = `
     AND NOT EXISTS (
       SELECT 1 FROM jobs earlier
       WHERE earlier.conversation_id = j.conversation_id AND earlier.generation = j.generation
-        AND earlier.leader_id IS NULL AND earlier.status IN ('queued','running','ready','sending','uncertain')
+        AND earlier.leader_id IS NULL AND earlier.status IN ('queued','running','ready','sending')
         AND (earlier.outcome IS NULL OR earlier.outcome='reply')
         AND (earlier.status <> 'queued' OR (earlier.rowid < j.rowid AND earlier.type IN (SELECT value FROM json_each(?))))
     )
@@ -51,13 +52,30 @@ const NEXT_OUTPUT = `
     AND NOT EXISTS (
       SELECT 1 FROM jobs other
       WHERE other.conversation_id=j.conversation_id AND other.generation=j.generation
-        AND other.leader_id IS NULL AND other.status IN ('queued','running','ready','sending','uncertain')
+        AND other.leader_id IS NULL AND other.status IN ('queued','running','ready','sending')
         AND (other.outcome IS NULL OR other.outcome='reply')
-        AND (other.status IN ('running','sending','uncertain') OR (other.status='ready' AND other.rowid < j.rowid))
+        AND (other.status IN ('running','sending') OR (other.status='ready' AND other.rowid < j.rowid))
     )
   ORDER BY j.not_before, j.created_at, j.id LIMIT 1
 `;
 
+const INTERRUPTED_JOB = `
+  SELECT j.* FROM jobs j INDEXED BY jobs_lease
+  JOIN conversations c ON c.id=j.conversation_id
+  WHERE j.status=? AND j.leader_id IS NULL AND c.bot_id=?
+    AND j.conversation_id NOT IN (SELECT value FROM json_each(?))
+  ORDER BY j.lease_until LIMIT 1
+`;
+const MEMBERS = `
+  SELECT conversation_id,type,status,generation,attempt,outcome,
+    EXISTS(SELECT 1 FROM outbox WHERE job_id=jobs.id) AS has_output
+  FROM jobs WHERE leader_id=? LIMIT ?
+`;
+const RETRY = `
+  UPDATE jobs NOT INDEXED SET status='queued', lease_until=NULL, not_before=?, updated_at=?,
+    error_code=?,payload=json_set(payload,'$.sealed',1)
+  WHERE ${GROUP} AND status='running'
+`;
 const GROUP_MESSAGES = `
   SELECT source_message_id AS messageId, content AS text, created_at AS date
   FROM messages WHERE conversation_id = ? AND turn_id = ? AND role = 'user'
@@ -65,7 +83,7 @@ const GROUP_MESSAGES = `
 `;
 
 const START = `
-  UPDATE jobs NOT INDEXED SET status = 'running', attempt = attempt + 1, lease_until = ?, updated_at = ?
+  UPDATE jobs NOT INDEXED SET status = 'running', error_code=NULL, attempt = attempt + 1, lease_until = ?, updated_at = ?
   WHERE ${GROUP} AND status = 'queued'
 `;
 const FINISH = `
@@ -76,7 +94,7 @@ const FINISH = `
 `;
 const READY = `
   UPDATE jobs NOT INDEXED SET status = 'ready', outcome = ?, not_before = ?, updated_at = ?, lease_until = NULL
-  WHERE ${GROUP} AND status IN ('running','sending','ready')
+  WHERE ${GROUP} AND status IN ('queued','running','sending','ready')
 `;
 const SENDING = `
   UPDATE jobs NOT INDEXED SET status = 'sending', updated_at = ?
@@ -118,6 +136,8 @@ function readTask(database: Database, job: Job, conversation: Conversation): Tas
 export function queueStore(database: Database, stores: Stores, options: QueueOptions) {
   const { conversations, jobs, settings, reactions } = stores;
   const { botId, ownerId, policy } = options;
+  const notifications = notificationStore(database, botId, ownerId);
+  const leaseMs = Math.max(PROCESSOR_TIMEOUT_MS, options.processorTimeoutMs ?? PROCESSOR_TIMEOUT_MS);
   const types = JSON.stringify(options.types);
 
   function authorized(chat: Conversation, now: number) {
@@ -137,7 +157,7 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
     if (job?.status !== JOB_STATUS.RUNNING || job.attempt !== task.attempt || job.type !== task.type) {
       return undefined;
     }
-    return job.conversation_id === task.conversation.id && job.generation === task.conversation.generation ? job : undefined;
+    return task.conversation.bot_id === botId && job.conversation_id === task.conversation.id && job.generation === task.conversation.generation ? job : undefined;
   }
 
   function canProcess(job: Job, chat: Conversation, now: number) {
@@ -168,11 +188,97 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
   // Confirmed delivery wins. The fallback explains why any required parts are missing.
   function finish(id: string, now: number, fallback: "dead" | "cancelled" | "uncertain" = JOB_STATUS.CANCELLED, error: string | null = null) {
     run(database, "UPDATE outbox SET state='cancelled' WHERE job_id=? AND state='pending'", id);
-    run(database, FINISH, fallback, error, now, id, id);
+    const changed = run(database, FINISH, fallback, error, now, id, id);
+    if (error && changed.changes) {
+      const job = jobs.getJob(id);
+      if (job && job.status !== JOB_STATUS.SENT) {
+        notifications.enqueue(job, conversations.conversation(job.conversation_id), error, now);
+        options.log?.(`job terminal code=${error}`);
+      }
+    }
   }
 
   function ready(id: string, outcome: (typeof RESULT)[keyof typeof RESULT], now: number, delay = 0) {
     run(database, READY, outcome, now + delay, now, id, id);
+  }
+
+  function retry(job: Job, now: number, error: string) {
+    const delay = RETRY_DELAYS[job.attempt - 1];
+    if (delay === undefined) {
+      finish(job.id, now, JOB_STATUS.DEAD, JOB_ERROR.EXHAUSTED);
+      return;
+    }
+    run(database, RETRY, now + delay, now, error, job.id, job.id);
+    options.log?.(`retry code=${error} attempt=${job.attempt}`);
+  }
+
+  function resumeOutput(job: Job, now: number) {
+    const parts = jobs.getOutbox(job.id);
+    const unknown = parts.find((part) => part.state === OUTBOX_STATE.SENDING || part.state === OUTBOX_STATE.UNCERTAIN);
+    if (unknown) {
+      run(database, "UPDATE outbox SET state='uncertain' WHERE job_id=? AND state='sending'", job.id);
+      finish(job.id, now, JOB_STATUS.UNCERTAIN, unknown.destination.reactionTo ? JOB_ERROR.REACTION_UNKNOWN : JOB_ERROR.UNKNOWN);
+    } else if (job.status === JOB_STATUS.SENDING) {
+      finish(job.id, now, JOB_STATUS.UNCERTAIN, JOB_ERROR.UNKNOWN);
+    } else if (parts.length && !parts.some((part) => part.state === OUTBOX_STATE.CANCELLED)) {
+      ready(job.id, RESULT.REPLY, now, Math.max(0, job.not_before - now));
+      if (!nextPart(job.id)) {
+        finish(job.id, now);
+      }
+    } else {
+      finish(job.id, now, JOB_STATUS.DEAD, JOB_ERROR.RECOVERY);
+    }
+  }
+
+  function recover(now: number, busy: string[]) {
+    return atomic(database, () => {
+      const excluded = JSON.stringify(busy);
+      const row = get(database, INTERRUPTED_JOB, JOB_STATUS.SENDING, botId, excluded) ?? get(database, INTERRUPTED_JOB, JOB_STATUS.RUNNING, botId, excluded);
+      if (!row) {
+        return {};
+      }
+      const job = jobRow.parse(row);
+      if (job.status === JOB_STATUS.RUNNING && job.lease_until !== null && job.lease_until > now) {
+        return { at: job.lease_until };
+      }
+
+      const chat = conversations.conversation(job.conversation_id);
+      if (job.status === JOB_STATUS.SENDING) {
+        resumeOutput(job, now);
+      } else if (!canProcess(job, chat, now)) {
+        finish(job.id, now);
+      } else if (job.outcome || get(database, HAS_OUTPUT, job.id, job.id, job.id)) {
+        resumeOutput(job, now);
+      } else if (!validGroup(job)) {
+        finish(job.id, now, JOB_STATUS.DEAD, JOB_ERROR.RECOVERY);
+      } else {
+        retry(job, now, JOB_ERROR.TIMEOUT);
+      }
+      return { skip: true, status: jobs.getJob(job.id)?.status };
+    });
+  }
+
+  function validGroup(job: Job) {
+    const members = all(database, MEMBERS, job.id, MAX_GROUP_SIZE);
+    if (job.type !== JOB_TYPE.TRANSCRIBE && job.attempt > 0) {
+      const messages = all(database, GROUP_MESSAGES, job.conversation_id, job.id, MAX_GROUP_SIZE + 1);
+      if (messages.length !== members.length + 1) {
+        return false;
+      }
+    }
+    return (
+      members.length < MAX_GROUP_SIZE &&
+      members.every(
+        (member) =>
+          member.conversation_id === job.conversation_id &&
+          member.type === job.type &&
+          member.status === job.status &&
+          member.generation === job.generation &&
+          Number(member.attempt) <= job.attempt &&
+          !member.outcome &&
+          !member.has_output,
+      )
+    );
   }
 
   function reserve(now: number, busy: string[]) {
@@ -192,6 +298,14 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
         return { skip: true };
       }
 
+      if (job.outcome || get(database, HAS_OUTPUT, job.id, job.id, job.id)) {
+        resumeOutput(job, now);
+        return { skip: true };
+      }
+      if (job.attempt >= MAX_ATTEMPTS || !validGroup(job)) {
+        finish(job.id, now, JOB_STATUS.DEAD, JOB_ERROR.RECOVERY);
+        return { skip: true };
+      }
       let task: Task | undefined;
       try {
         task = readTask(database, job, chat);
@@ -204,7 +318,7 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
         finish(job.id, now, JOB_STATUS.DEAD, JOB_ERROR.INVALID);
         return { skip: true };
       }
-      run(database, START, now + LEASE_MS, now, job.id, job.id);
+      run(database, START, now + leaseMs, now, job.id, job.id);
       const ending = acknowledgement(task);
       if (ending) {
         transition(chat, ending, now);
@@ -218,7 +332,7 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
     });
   }
 
-  function complete(task: Task, result: ReturnType<typeof validateResult> | undefined, now: number, cancelled = false) {
+  function complete(task: Task, result: ReturnType<typeof validateResult> | undefined, now: number, cancelled = false, error: string = JOB_ERROR.PROCESSOR) {
     atomic(database, () => {
       const job = runningJob(task);
       if (!job) {
@@ -231,7 +345,15 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
         return;
       }
       if (!result) {
-        finish(job.id, now, JOB_STATUS.DEAD, JOB_ERROR.PROCESSOR);
+        if (error === JOB_ERROR.TIMEOUT || error === JOB_ERROR.UNAVAILABLE || error === JOB_ERROR.TEMPORARY) {
+          if (get(database, HAS_OUTPUT, job.id, job.id, job.id)) {
+            resumeOutput(job, now);
+          } else {
+            retry(job, now, error);
+          }
+        } else {
+          finish(job.id, now, JOB_STATUS.DEAD, error);
+        }
         return;
       }
 
@@ -318,7 +440,7 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
       const chat = conversations.conversation(job.conversation_id);
       const part = nextPart(job.id);
       if (!part || part.state !== OUTBOX_STATE.PENDING) {
-        finish(job.id, now, JOB_STATUS.UNCERTAIN, JOB_ERROR.UNKNOWN);
+        resumeOutput(job, now);
         return { skip: true };
       }
       if (!authorized(chat, now)) {
@@ -352,6 +474,9 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
       }
 
       const chat = conversations.conversation(job.conversation_id);
+      if (chat.bot_id !== botId || part.generation !== job.generation) {
+        return;
+      }
       const current = chat.generation === job.generation;
 
       if (result.state === "confirmed") {
@@ -407,5 +532,27 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
     });
   }
 
-  return { isCurrent, reserve, complete, takePart, delivered };
+  function markTimeout(task: Task) {
+    atomic(database, () => {
+      if (runningJob(task)) {
+        run(database, "UPDATE jobs SET error_code=? WHERE id=?", JOB_ERROR.TIMEOUT, task.id);
+      }
+    });
+  }
+
+  function interrupt(task: Task, now: number) {
+    atomic(database, () => {
+      const job = runningJob(task);
+      if (!job) {
+        return;
+      }
+      if (job.attempt < MAX_ATTEMPTS && isCurrent(task, now) && !get(database, HAS_OUTPUT, job.id, job.id, job.id)) {
+        run(database, RETRY, now, now, null, job.id, job.id);
+      } else {
+        finish(job.id, now);
+      }
+    });
+  }
+
+  return { interrupt, markTimeout, recover, notifications, isCurrent, reserve, complete, takePart, delivered };
 }

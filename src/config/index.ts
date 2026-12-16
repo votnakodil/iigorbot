@@ -1,5 +1,5 @@
 import { z as zod } from "zod";
-import { DAY_MS, DEFAULT_MANUAL_PAUSE_MS, DEFAULT_REACTION_PROBABILITY, DEFAULT_REACTIONS_ENABLED, MAX_INTERACTIONS, MERGE_DEFAULTS, MINUTE_MS, SECOND_MS } from "../constants.ts";
+import * as defaults from "../constants.ts";
 
 const nonEmpty = zod.string().trim().min(1);
 const optionalKey = zod
@@ -21,7 +21,7 @@ function integer(min: number, max: number) {
   return zod.string().regex(/^\d+$/).transform(Number).pipe(zod.int().min(min).max(max));
 }
 
-const serviceTimeout = integer(1, 10 * MINUTE_MS).default(2 * MINUTE_MS);
+const serviceTimeout = integer(1, 10 * defaults.MINUTE_MS).default(2 * defaults.MINUTE_MS);
 
 const environmentSchema = zod
   .object({
@@ -42,17 +42,18 @@ const environmentSchema = zod
     WIKIPEDIA_ENABLED: enabled.default(false),
     DEEPL_ENABLED: enabled.default(false),
     DEEPL_API_KEY: optionalKey,
-    CONVERSATION_MAX_INTERACTIONS: integer(1, MAX_INTERACTIONS).default(MAX_INTERACTIONS),
-    CONVERSATION_MANUAL_PAUSE_MS: integer(SECOND_MS, DAY_MS).default(DEFAULT_MANUAL_PAUSE_MS),
-    CONVERSATION_MERGE_WINDOW_MS: integer(1, MINUTE_MS).default(MERGE_DEFAULTS.mergeWindowMs),
-    CONVERSATION_MERGE_MAX_WAIT_MS: integer(1, MINUTE_MS).default(MERGE_DEFAULTS.mergeMaxWaitMs),
-    CONVERSATION_REACTIONS_ENABLED: enabled.default(DEFAULT_REACTIONS_ENABLED),
+    CONVERSATION_MAX_INTERACTIONS: integer(1, defaults.MAX_INTERACTIONS).default(defaults.MAX_INTERACTIONS),
+    CONVERSATION_MANUAL_PAUSE_MS: integer(defaults.SECOND_MS, defaults.DAY_MS).default(defaults.DEFAULT_MANUAL_PAUSE_MS),
+    CONVERSATION_MERGE_WINDOW_MS: integer(1, defaults.MINUTE_MS).default(defaults.MERGE_DEFAULTS.mergeWindowMs),
+    CONVERSATION_MERGE_MAX_WAIT_MS: integer(1, defaults.MINUTE_MS).default(defaults.MERGE_DEFAULTS.mergeMaxWaitMs),
+    CONVERSATION_REACTIONS_ENABLED: enabled.default(defaults.DEFAULT_REACTIONS_ENABLED),
     CONVERSATION_REACTION_PROBABILITY: zod
       .string()
       .regex(/^(?:0(?:\.\d+)?|1(?:\.0+)?)$/)
       .transform(Number)
       .pipe(zod.number().min(0).max(1))
-      .default(DEFAULT_REACTION_PROBABILITY),
+      .default(defaults.DEFAULT_REACTION_PROBABILITY),
+    PROCESSOR_TIMEOUT_MS: integer(1, 10 * defaults.MINUTE_MS).default(defaults.PROCESSOR_TIMEOUT_MS),
     CONVERSATION_MAX_HEAVY_OPERATIONS: integer(1, 32).default(1),
   })
   .refine((env) => !env.TAVILY_ENABLED || !!env.TAVILY_API_KEY, {
@@ -99,6 +100,7 @@ const environmentSchema = zod
       mergeMaxWaitMs: env.CONVERSATION_MERGE_MAX_WAIT_MS,
       reactionsEnabled: env.CONVERSATION_REACTIONS_ENABLED,
       reactionProbability: env.CONVERSATION_REACTION_PROBABILITY,
+      processorTimeoutMs: env.PROCESSOR_TIMEOUT_MS,
       maxHeavyOperations: env.CONVERSATION_MAX_HEAVY_OPERATIONS,
     },
   }));

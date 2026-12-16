@@ -118,7 +118,16 @@ export function createTelegramTransport(token: string, fetchOverride?: (url: str
         return api.sendMessage(destination.chatId, text, {}, inner);
       }),
     answerInlineQuery: (id, results, signal) => outbound(signal, (inner) => api.answerInlineQuery(id, results, { cache_time: 0, is_personal: true }, inner)),
-    editInlineMessage: (id, text, signal) => outbound(signal, (inner) => api.editMessageTextInline(id, text, {}, inner)),
+    editInlineMessage: async (id, text, signal) => {
+      try {
+        return await withSignal(signal, (inner) => api.editMessageTextInline(id, text, {}, inner));
+      } catch (error) {
+        if (error instanceof GrammyError && error.error_code === 400 && /^Bad Request: message is not modified(?:$|:)/i.test(error.description)) {
+          return true;
+        }
+        throw deliveryFailure(error);
+      }
+    },
     answerCallbackQuery: (id, signal) => outbound(signal, (inner) => api.answerCallbackQuery(id, {}, inner)),
     setMessageReaction: async (destination, emoji, signal) => {
       if (destination.mode !== CONVERSATION_MODE.ORDINARY || !validReaction(emoji)) {
@@ -244,7 +253,7 @@ export class DeliveryRefusal extends TelegramFailure {
 
   constructor(retryMs?: number) {
     super("outbound operation refused");
-    this.retryMs = retryMs;
+    this.retryMs = retryMs && Number.isSafeInteger(retryMs) && retryMs > 0 && retryMs <= MAX_RETRY_AFTER_SECONDS * SECOND_MS ? retryMs : undefined;
   }
 }
 

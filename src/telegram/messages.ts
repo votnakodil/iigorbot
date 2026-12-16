@@ -116,3 +116,17 @@ export function reactionsText(preferences: Preferences, policy: AdminPolicy) {
   return `❤️ ${summary}
 ${warning}Доступны в Ordinary. Business и Inline: недоступны.`;
 }
+
+export const ERROR_MESSAGES = {
+  request: "⚠️ Не удалось обработать запрос. Попробуйте ещё раз.",
+  inline: "Не удалось подготовить ответ.",
+  business: "⚠️ Не удалось обработать Business-диалог. Проверьте переписку.",
+  partial: "⚠️ Подтверждена только часть ответа. Проверьте переписку.",
+  unknown: "⚠️ Доставку не удалось подтвердить. Повторной отправки не было.",
+  refused: "⚠️ Telegram отклонил отправку ответа.",
+};
+
+export function errorMessage(reason: keyof typeof ERROR_MESSAGES, count: number) {
+  const message = ERROR_MESSAGES[reason];
+  return count > 1 ? `${message} Заданий: ${count}.` : message;
+}

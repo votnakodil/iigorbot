@@ -49,11 +49,11 @@ const LAST_GROUP = `
   SELECT id, type, status, created_at, not_before, attempt, lease_until, json_extract(payload, '$.sealed') AS sealed
   FROM jobs
   WHERE conversation_id = ? AND generation = ? AND leader_id IS NULL
-    AND status IN ('queued','running','ready','sending','uncertain') AND (outcome IS NULL OR outcome='reply')
+    AND status IN ('queued','running','ready','sending') AND (outcome IS NULL OR outcome='reply')
   ORDER BY rowid DESC LIMIT 1
 `;
 
-const HAS_OUTPUT = `
+export const HAS_OUTPUT = `
   SELECT 1 FROM outbox WHERE job_id = ?
   UNION ALL
   SELECT 1 FROM reaction_claims WHERE job_id = ?

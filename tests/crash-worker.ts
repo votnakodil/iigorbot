@@ -1,0 +1,51 @@
+import { JOB_ERROR, JOB_TYPE } from "../src/constants.ts";
+import { validateResult } from "../src/conversation/processor.ts";
+import { DEFAULT_POLICY } from "../src/preferences.ts";
+import { Storage } from "../src/storage/index.ts";
+import { normalizeBatch } from "../src/telegram/normalize.ts";
+
+const [, , path, point] = process.argv;
+if (!path || !point) {
+  throw new Error("Missing crash fixture parameters");
+}
+const storage = Storage.open(path);
+const now = 1700000000000;
+const owner = { id: 100, is_bot: false };
+const updates = [1, 2].map((id) => ({ update_id: id, message: { message_id: id, from: owner, chat: { id: 100, type: "private" }, date: now / 1000, text: "input" } }));
+storage.commitUpdates("42", undefined, normalizeBatch(updates, "42", "100", now), now);
+const queue = storage.queue({ botId: "42", ownerId: "100", types: [JOB_TYPE.ORDINARY], policy: DEFAULT_POLICY });
+const at = now + 1000;
+const task = queue.reserve(at, []).task;
+if (!task) {
+  throw new Error("No reservation");
+}
+
+function crash(boundary: string) {
+  if (point === boundary) {
+    process.kill(process.pid, "SIGKILL");
+  }
+}
+
+crash("reserved");
+const output = validateResult(task, { kind: "reply", texts: ["one", "two"] });
+crash("processed");
+if (point === "retry") {
+  queue.complete(task, undefined, at, false, JOB_ERROR.TEMPORARY);
+  crash("retry");
+}
+if (point === "failure" || point === "notifying") {
+  queue.complete(task, undefined, at);
+  crash("failure");
+  if (queue.notifications.take(at, []).notice) {
+    crash("notifying");
+  }
+}
+queue.complete(task, output, at);
+crash("outbox");
+const part = queue.takePart(at, []).part;
+if (part) {
+  crash("sending");
+  queue.delivered(part, { state: "confirmed", messageId: "90", text: "one" }, at);
+  crash("receipt");
+}
+throw new Error("Unknown crash boundary");

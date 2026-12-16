@@ -2,7 +2,7 @@ import { closeSync, mkdirSync, openSync, rmSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { backup, Database } from "node:sqlite";
 import { COMMAND_STATUS, CONVERSATION_MODE, MAX_INTERACTIONS, MERGE_DEFAULTS, POLLING_RECOVERY_MS, UPDATE_DISPOSITION } from "../constants.ts";
-import type { StoredAction, StoredEvent } from "../interactions.ts";
+import type { BusinessConnection, StoredAction, StoredEvent } from "../interactions.ts";
 import { type AdminPolicy, DEFAULT_POLICY } from "../preferences.ts";
 import { conversationStore } from "./conversations.ts";
 import { cursorStore } from "./cursor.ts";
@@ -41,6 +41,14 @@ const EXPIRE_PENDING = `
   UPDATE pending_commands
   SET status = ?
   WHERE status = ? AND expires_at <= ?
+`;
+
+const PENDING_CONNECTION = `
+  SELECT c.connection_id FROM jobs j INDEXED BY jobs_available
+  JOIN conversations c ON c.id=j.conversation_id AND c.generation=j.generation
+  WHERE j.status IN ('queued','running','ready') AND j.leader_id IS NULL AND (j.outcome IS NULL OR j.outcome='reply')
+    AND c.mode='business' AND c.bot_id=? AND c.connection_id NOT IN (SELECT value FROM json_each(?))
+  LIMIT 1
 `;
 
 const BUSY_TIMEOUT_MS = 2_000;
@@ -177,6 +185,15 @@ export class Storage {
   queue(options: QueueOptions) {
     const stores = { conversations: this.#conversations, jobs: this.#jobs, settings: this.#settings, reactions: this.#reactions };
     return queueStore(this.#database, stores, options);
+  }
+
+  pendingConnection(botId: string, verified: Set<string>) {
+    const row = get(this.#database, PENDING_CONNECTION, botId, JSON.stringify([...verified]));
+    return row && String(row.connection_id);
+  }
+
+  refreshConnection(botId: string, connection: BusinessConnection, now: number) {
+    atomic(this.#database, () => this.#settings.saveConnection(botId, connection, now));
   }
 
   diagnostics() {

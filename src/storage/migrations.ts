@@ -198,6 +198,25 @@ UPDATE jobs SET outcome='reply'
     AND NOT EXISTS (SELECT 1 FROM outbox WHERE job_id=jobs.id AND state IN ('sending','uncertain'));
 `,
   },
+  {
+    version: 6,
+    sql: `
+DROP INDEX jobs_dialog;
+CREATE INDEX jobs_dialog ON jobs(conversation_id,generation)
+  WHERE leader_id IS NULL AND status IN ('queued','running','ready','sending')
+    AND (outcome IS NULL OR outcome='reply');
+CREATE TABLE notifications (
+  job_id TEXT PRIMARY KEY NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  bot_id TEXT NOT NULL, owner_id TEXT NOT NULL, reason TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','sending','sent','uncertain','cancelled','dead')),
+  attempts INTEGER NOT NULL DEFAULT 0, not_before INTEGER NOT NULL, created_at INTEGER NOT NULL,
+  batch TEXT, started_at INTEGER, finished_at INTEGER
+) STRICT;
+CREATE INDEX notice_due ON notifications(bot_id,owner_id,state,not_before);
+CREATE INDEX notice_rate ON notifications(bot_id,owner_id,started_at) WHERE reason NOT IN ('request','inline');
+CREATE INDEX notice_batch ON notifications(batch) WHERE batch IS NOT NULL;
+`,
+  },
 ] satisfies readonly Migration[];
 
 export type Migration = { version: number; sql: string };

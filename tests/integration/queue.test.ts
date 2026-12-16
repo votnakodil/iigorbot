@@ -4,9 +4,9 @@ import { join } from "node:path";
 import { Database } from "node:sqlite";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { runApplication } from "../../src/application.ts";
-import { DAY_MS, JOB_TYPE, MAX_GROUP_SIZE } from "../../src/constants.ts";
+import { DAY_MS, JOB_ERROR, JOB_TYPE, MAX_GROUP_SIZE } from "../../src/constants.ts";
 import { dispatch } from "../../src/conversation/dispatcher.ts";
-import { type Processor, type Task, validateResult } from "../../src/conversation/processor.ts";
+import { type Processor, ProcessorFailure, type Task, validateResult } from "../../src/conversation/processor.ts";
 import { startQueue } from "../../src/conversation/queue.ts";
 import { DEFAULT_POLICY } from "../../src/preferences.ts";
 import { type ConversationIdentity, Storage } from "../../src/storage/index.ts";
@@ -514,6 +514,7 @@ test("gateway keeps polling and serving commands and inline queries during infer
   const getUpdates = vi
     .fn()
     .mockResolvedValueOnce([message(1)])
+    .mockResolvedValueOnce([])
     .mockReturnValueOnce(first.promise)
     .mockReturnValue(pending.promise);
   const environment = { ...validEnvironment, TELEGRAM_OWNER_USER_ID: "100", SQLITE_PATH: path, CONVERSATION_MERGE_WINDOW_MS: "10", CONVERSATION_MERGE_MAX_WAIT_MS: "10" };
@@ -528,7 +529,7 @@ test("gateway keeps polling and serving commands and inline queries during infer
   expect(processor).toHaveBeenCalledOnce();
   expect(admin).toHaveBeenCalledOnce();
   expect(answer).toHaveBeenCalledOnce();
-  expect(getUpdates).toHaveBeenCalledTimes(3);
+  expect(getUpdates).toHaveBeenCalledTimes(4);
   controller.abort();
   pending.resolve([]);
   expect(await running).toBe(0);
@@ -559,7 +560,7 @@ test("upgrades populated version 4 with existing delivery, preferences and react
     database.exec(seed);
   }
   storage = Storage.open(legacy);
-  expect(storage.diagnostics().schemaVersion).toBe(5);
+  expect(storage.diagnostics().schemaVersion).toBe(6);
   expect(storage.history("c")[0]?.content).toBe("old");
   expect(storage.getJob("j")?.status).toBe("sent");
   expect(storage.getOutbox("j")[0]?.content).toBe("answer");
@@ -695,7 +696,10 @@ test("worker storage errors abort polling and report only a safe code", async ()
   database.exec(fail);
   const error = vi.fn();
   const environment = { ...validEnvironment, TELEGRAM_OWNER_USER_ID: "100", SQLITE_PATH: path };
-  const transport: TelegramTransport = { getMe, getUpdates: (_, abort) => new Promise((resolve) => abort.addEventListener("abort", () => resolve([]), { once: true })) };
+  const transport: TelegramTransport = {
+    getMe,
+    getUpdates: ({ timeout }, abort) => (timeout === 0 ? Promise.resolve([]) : new Promise((resolve) => abort.addEventListener("abort", () => resolve([]), { once: true }))),
+  };
   const running = runApplication({ environment, processors: { ordinary_text: async () => ({ kind: "none" }) }, log: () => {}, error, transportFactory: () => transport });
   await vi.advanceTimersByTimeAsync(1010);
   expect(await running).toBe(1);
@@ -1383,4 +1387,544 @@ test.each([true, false])("reaction-only intent requires all receipts, missing fi
   queue.delivered(take(), { state: "confirmed", messageId: null }, DELIVERY_TIME);
   expect(storage.getJob(task.id)?.status).toBe(missing ? "cancelled" : "sent");
   expect(storage.getConversation(ordinary)?.state).toBe(missing ? "active" : "closed");
+});
+
+function notices() {
+  using db = new Database(path);
+  return db.prepare("SELECT reason,state,attempts,batch FROM notifications ORDER BY rowid").all();
+}
+
+const adminReceipt = { message_id: 99, chat: { id: 100, type: "private" } };
+
+test("only an expired idle leader can restore its original turn and attempts", () => {
+  commit([message(1), message(2)]);
+  const task = reserve();
+  restart();
+  const queue = storage.queue(options);
+  const expires = DELIVERY_TIME + 300000;
+  expect(queue.recover(expires - 1, [])).toEqual({ at: expires });
+  expect(queue.recover(expires, [chat()])).toEqual({});
+  expect(storage.queue({ ...options, botId: "77" }).recover(expires, [])).toEqual({});
+  expect(queue.recover(expires, []).status).toBe("queued");
+  expect(queue.recover(expires, [])).toEqual({});
+  for (const id of [1, 2]) {
+    expect(storage.getJob(key(id))).toMatchObject({ attempt: 1, status: "queued", lease_until: null, not_before: expires + 2000 });
+  }
+  expect(queue.reserve(expires + 1999, []).task).toBeUndefined();
+  const next = queue.reserve(expires + 2000, []).task;
+  expect(next).toMatchObject({ ...task, attempt: 2 });
+  queue.complete(task, validateResult(task, { kind: "reply", texts: ["late"] }), expires + 2001);
+  expect(storage.getOutbox(task.id)).toEqual([]);
+});
+
+test.each([JOB_ERROR.TEMPORARY, JOB_ERROR.UNAVAILABLE, JOB_ERROR.TIMEOUT])("persists %s delays and exhausts exactly three starts", async (code) => {
+  commit([message(1), message(2)]);
+  const sendAdminMessage = vi.fn(async () => adminReceipt);
+  const processor = vi.fn<Processor>(async () => {
+    throw new ProcessorFailure(code);
+  });
+  launch(processor, 1, { ...idle, sendAdminMessage });
+  await vi.advanceTimersByTimeAsync(1010);
+  expect(storage.getJob(key(1))).toMatchObject({ attempt: 1, error_code: code, not_before: base + 3001 });
+  expect(vi.getTimerCount()).toBe(1);
+  await worker?.stop();
+  restart();
+  launch(processor, 1, { ...idle, sendAdminMessage });
+  await vi.advanceTimersByTimeAsync(1989);
+  expect(processor).toHaveBeenCalledOnce();
+  await vi.advanceTimersByTimeAsync(8000);
+  expect(processor).toHaveBeenCalledTimes(2);
+  expect(notices()).toEqual([]);
+  await vi.advanceTimersByTimeAsync(30);
+  expect(processor.mock.calls.map(([task]) => task.attempt)).toEqual([1, 2, 3]);
+  expect(storage.getJob(key(2))).toMatchObject({ attempt: 3, error_code: "exhausted", status: "dead" });
+  expect(sendAdminMessage).toHaveBeenCalledExactlyOnceWith("100", expect.stringContaining("Попробуйте"), { inline_keyboard: [] }, expect.anything());
+  expect(notices()).toMatchObject([{ state: "sent", attempts: 1 }]);
+  expect(storage.history(chat())).toHaveLength(2);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test("timeout stops typing but a stubborn processor owns its slot beyond lease", async () => {
+  incoming(1);
+  const gate = Promise.withResolvers<void>();
+  const sendTyping = vi.fn(async () => true);
+  const processor = vi.fn<Processor>(async () => {
+    await gate.promise;
+    return { kind: "reply", texts: ["late"] };
+  });
+  worker = startQueue({
+    ...options,
+    storage,
+    transport: { ...idle, sendTyping },
+    processors: { ordinary_text: processor },
+    processorTimeoutMs: 600,
+    maxHeavyOperations: 1,
+    signal,
+    now: Date.now,
+    onError: vi.fn(),
+  });
+  await vi.advanceTimersByTimeAsync(1700);
+  expect(processor.mock.calls[0]?.[1].aborted).toBe(true);
+  expect(storage.getJob(key(1))).toMatchObject({ error_code: "timeout", status: "running" });
+  commit([message(2)]);
+  await vi.advanceTimersByTimeAsync(310000);
+  worker.wake();
+  await vi.advanceTimersByTimeAsync(5);
+  expect(sendTyping).toHaveBeenCalledOnce();
+  expect(processor).toHaveBeenCalledOnce();
+  let finished = false;
+  const stopping = worker.stop().then(() => {
+    finished = true;
+  });
+  await vi.advanceTimersByTimeAsync(5);
+  expect(finished).toBe(false);
+  gate.resolve();
+  await stopping;
+  expect(storage.getOutbox(key(1))).toEqual([]);
+  expect(storage.getJob(key(1))?.status).toBe("queued");
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test.each(["manual", "generation", "rights", "clear"] as const)("invalidates a delayed retry on %s", (reason) => {
+  const identity = business();
+  const task = reserve();
+  storage.queue(options).complete(task, undefined, DELIVERY_TIME, false, JOB_ERROR.TEMPORARY);
+  vi.setSystemTime(base + 301000);
+  if (reason === "manual") {
+    commit([businessMessage(200, "biz", owner)]);
+  }
+  if (reason === "generation") {
+    storage.incrementGeneration(chat(identity));
+  }
+  if (reason === "rights") {
+    commit([rights("biz", false)]);
+  }
+  if (reason === "clear") {
+    storage.clearHistory(chat(identity));
+  }
+  restart();
+  expect(storage.getJob(task.id)?.status).toBe("cancelled");
+  expect(storage.queue(options).reserve(Date.now(), [])).toEqual({});
+  expect(notices()).toEqual([]);
+});
+
+test("retry seals a turn and a previous remerge consumes one start", () => {
+  incoming(1);
+  const old = reserve();
+  incoming(2, 1100);
+  const next = reserve(2100);
+  expect(next.attempt).toBe(2);
+  const queue = storage.queue(options);
+  queue.complete(next, undefined, base + 2100, false, JOB_ERROR.TEMPORARY);
+  incoming(3, 2200);
+  expect(storage.getJob(old.id)?.not_before).toBe(base + 10100);
+  const last = reserve(10100);
+  expect(last).toMatchObject({ attempt: 3, messages: [{ messageId: "1" }, { messageId: "2" }] });
+  queue.complete(last, undefined, base + 10100, false, JOB_ERROR.TEMPORARY);
+  expect(reserve(10101).id).toBe(key(3));
+});
+
+test("an interrupted text stops later parts but releases the next turn", async () => {
+  incoming(1);
+  const task = reserve();
+  const queue = prepare(task, ["first", "second", "third"]);
+  queue.delivered(take(), CONFIRMED, DELIVERY_TIME);
+  take(base + 2000);
+  incoming(2, 3000);
+  restart();
+  const processor = vi.fn<Processor>(async () => ({ kind: "none" }));
+  const sendMessage = vi.fn();
+  const sendAdminMessage = vi.fn(async () => adminReceipt);
+  launch(processor, 1, { ...idle, sendMessage, sendAdminMessage });
+  await vi.advanceTimersByTimeAsync(1100);
+  expect(storage.getJob(task.id)?.status).toBe("uncertain");
+  expect(storage.getOutbox(task.id)).toMatchObject([{ state: "sent", sent_at: DELIVERY_TIME, telegram_message_id: "91" }, { state: "uncertain" }, { state: "cancelled" }]);
+  expect(sendMessage).not.toHaveBeenCalled();
+  expect(sendAdminMessage).toHaveBeenCalledOnce();
+  expect(processor.mock.calls[0]?.[0].id).toBe(key(2));
+  expect(notices()).toMatchObject([{ reason: "partial", state: "sent" }]);
+});
+
+test.each([true, false])("interrupted reaction retains confirmed text=%s and never repeats", (text) => {
+  incoming(1);
+  const task = prepareReactions(text ? ["first"] : []);
+  if (text) {
+    storage.queue(options).delivered(take(), CONFIRMED, DELIVERY_TIME);
+  }
+  take();
+  restart();
+  const queue = storage.queue(options);
+  expect(queue.recover(DELIVERY_TIME, []).status).toBe(text ? "sent" : "uncertain");
+  expect(storage.getJob(task.id)?.error_code).toBe("reaction_uncertain");
+  expect(queue.takePart(DELIVERY_TIME, [])).toEqual({});
+  expect(notices()).toHaveLength(text ? 0 : 1);
+});
+
+test("a saved result wins over an expired lease even without a processor", async () => {
+  incoming(1);
+  const task = reserve();
+  prepare(task, ["saved"]);
+  using db = new Database(path);
+  db.exec("UPDATE jobs SET status='running',lease_until=1");
+  restart();
+  const sendMessage = vi.fn(async () => ({ message_id: 33, chat: { id: 100 }, text: "saved" }));
+  worker = startQueue({ ...options, storage, transport: { ...idle, sendMessage }, processors: {}, maxHeavyOperations: 1, signal, now: Date.now, onError: vi.fn() });
+  await vi.advanceTimersByTimeAsync(1100);
+  expect(sendMessage).toHaveBeenCalledOnce();
+  expect(storage.getJob(task.id)).toMatchObject({ status: "sent", attempt: 1 });
+});
+
+test("failure and notification roll back together", () => {
+  incoming(1);
+  const task = reserve();
+  using db = new Database(path);
+  db.exec("CREATE TRIGGER fail_notice BEFORE INSERT ON notifications BEGIN SELECT RAISE(ABORT,'rollback'); END");
+  expect(() => storage.queue(options).complete(task, undefined, DELIVERY_TIME)).toThrow("rollback");
+  expect(storage.getJob(task.id)?.status).toBe("running");
+  expect(notices()).toEqual([]);
+});
+
+test.each(["refused", "network", "wrong chat"] as const)("no recursion or replay after owner notification %s", async (reason) => {
+  incoming(1);
+  const task = reserve();
+  storage.queue(options).complete(task, undefined, DELIVERY_TIME);
+  restart();
+  const sendAdminMessage = vi.fn(async () => {
+    if (reason === "network") {
+      throw new Error("secret");
+    }
+    if (reason === "refused") {
+      throw new DeliveryRefusal();
+    }
+    return { message_id: 1, chat: { id: 999, type: "private" } };
+  });
+  for (let round = 0; round < 2; round++) {
+    launch(vi.fn(), 1, { ...idle, sendAdminMessage });
+    await vi.advanceTimersByTimeAsync(1200);
+    await worker?.stop();
+    restart();
+  }
+  expect(sendAdminMessage).toHaveBeenCalledOnce();
+  expect(notices()).toMatchObject([{ state: reason === "refused" ? "dead" : "uncertain", attempts: 1 }]);
+});
+
+test("administrative rate survives restart, groups errors and does not throttle requests", async () => {
+  business(200);
+  const sendAdminMessage = vi.fn(async () => adminReceipt);
+  const processor: Processor = async () => {
+    throw new Error("secret");
+  };
+  launch(processor, 1, { ...idle, sendAdminMessage });
+  await vi.advanceTimersByTimeAsync(1100);
+  await worker?.stop();
+  restart();
+  business(201);
+  business(202);
+  commit([message(1, "secret")]);
+  launch(processor, 1, { ...idle, sendAdminMessage });
+  await vi.advanceTimersByTimeAsync(59899);
+  expect(sendAdminMessage).toHaveBeenCalledTimes(2);
+  expect(storage.queue({ ...options, ownerId: "101" }).notifications.take(base + 100000, [])).toEqual({});
+  await vi.advanceTimersByTimeAsync(20);
+  expect(sendAdminMessage).toHaveBeenCalledTimes(3);
+  expect(sendAdminMessage).toHaveBeenLastCalledWith("100", expect.stringContaining("Заданий: 2"), { inline_keyboard: [] }, expect.anything());
+  expect(JSON.stringify(sendAdminMessage.mock.calls)).not.toContain("secret");
+  expect(new Set(notices().map((row) => row.batch)).size).toBe(3);
+});
+
+test.each([true, false])("invalid inline output edits only intact correlation, cleared=%s", async (clear) => {
+  const [query] = commit([{ update_id: ++sequence, inline_query: { id: "q", from: owner, query: "query" } }]);
+  if (query?.effect?.kind !== "inline_query") {
+    throw new Error("missing query");
+  }
+  commit([{ update_id: ++sequence, chosen_inline_result: { from: owner, result_id: query.effect.resultId, inline_message_id: "target", query: "query" } }]);
+  const task = reserve();
+  storage.queue(options).complete(task, undefined, DELIVERY_TIME, false, JOB_ERROR.OUTPUT);
+  if (clear) {
+    storage.clearHistory(task.conversation.id);
+  }
+  restart();
+  const editInlineMessage = vi.fn(async () => true);
+  const sendMessage = vi.fn();
+  launch(vi.fn(), 1, { ...idle, editInlineMessage, sendMessage });
+  await vi.advanceTimersByTimeAsync(1100);
+  expect(sendMessage).not.toHaveBeenCalled();
+  expect(editInlineMessage).toHaveBeenCalledTimes(clear ? 0 : 1);
+  if (!clear) {
+    expect(editInlineMessage).toHaveBeenCalledWith("target", "Не удалось подготовить ответ.", expect.anything());
+  }
+});
+
+test("not modified is confirmation only for an inline edit", async () => {
+  const api = createTelegramTransport(validEnvironment.TELEGRAM_BOT_TOKEN, async () => Response.json({ ok: false, error_code: 400, description: "Bad Request: message is not modified: same text" }));
+  expect(await api.editInlineMessage("target", "expected", signal)).toBe(true);
+  await expect(api.sendMessage({ mode: "ordinary", chatId: "100" }, "expected", signal)).rejects.toBeInstanceOf(DeliveryRefusal);
+});
+
+test.each(["manual", "revoked", "allowed", "unavailable"])("startup drains updates and checks saved Business access: %s", async (mode) => {
+  const identity = business();
+  const task = reserve();
+  prepare(task, ["saved"]);
+  vi.setSystemTime(base + 301000);
+  const controller = new AbortController();
+  const sendMessage = vi.fn(async () => ({ message_id: 33, chat: { id: 200 }, business_connection_id: "biz", text: "saved" }));
+  const getBusinessConnection = vi.fn(async () => (mode === "unavailable" ? undefined : rights("biz", mode === "allowed").business_connection));
+  const batches = [[message(3)], mode === "manual" ? [businessMessage(200, "biz", owner)] : []];
+  const getUpdates: TelegramTransport["getUpdates"] = async (request, abort) => {
+    if (request.timeout === 0) {
+      expect(sendMessage).not.toHaveBeenCalled();
+      return batches.shift() ?? [];
+    }
+    return new Promise((resolve) => abort.addEventListener("abort", () => resolve([]), { once: true }));
+  };
+  const environment = { ...validEnvironment, TELEGRAM_OWNER_USER_ID: "100", SQLITE_PATH: path };
+  const running = runApplication({ environment, signal: controller.signal, log: vi.fn(), error: vi.fn(), transportFactory: () => ({ getMe, getUpdates, getBusinessConnection, sendMessage }) });
+  await vi.advanceTimersByTimeAsync(50);
+  controller.abort();
+  expect(await running).toBe(mode === "unavailable" ? 1 : 0);
+  expect(getBusinessConnection).toHaveBeenCalledTimes(mode === "manual" ? 0 : 1);
+  expect(sendMessage).toHaveBeenCalledTimes(mode === "allowed" ? 1 : 0);
+  expect(storage.getJob(task.id)?.status).toBe({ allowed: "sent", manual: "cancelled", revoked: "cancelled", unavailable: "ready" }[mode]);
+  expect(storage.getConversation(identity)).toBeDefined();
+});
+
+test("restart preserves the 429 deadline, destination and sole retry", () => {
+  incoming(1);
+  const task = reserve();
+  const queue = prepare(task);
+  const part = take();
+  queue.delivered(part, { state: "refused", retryMs: 3000 }, DELIVERY_TIME);
+  restart();
+  const resumed = storage.queue(options);
+  expect(resumed.takePart(DELIVERY_TIME + 2999, [])).toEqual({ at: DELIVERY_TIME + 3000 });
+  const retry = take(DELIVERY_TIME + 3000);
+  expect(retry).toEqual({ ...part, attempts: 1 });
+  resumed.delivered(retry, { state: "refused", retryMs: 3000 }, DELIVERY_TIME + 3000);
+  expect(storage.getJob(task.id)?.status).toBe("dead");
+});
+
+test("an invalid output never retries or leaks rejected content", async () => {
+  incoming(1);
+  const processor = vi.fn<Processor>(async () => ({ kind: "reply", texts: [" "] }));
+  const sendAdminMessage = vi.fn(async () => adminReceipt);
+  launch(processor, 1, { ...idle, sendAdminMessage });
+  await vi.advanceTimersByTimeAsync(30000);
+  expect(processor).toHaveBeenCalledOnce();
+  expect(storage.getJob(key(1))?.error_code).toBe("invalid_result");
+  expect(sendAdminMessage).toHaveBeenCalledOnce();
+});
+
+test("a normal stop requeues only active safe work and releases listeners", async () => {
+  incoming(1);
+  const processor: Processor = async (_, abort) => {
+    await new Promise((resolve) => abort.addEventListener("abort", resolve, { once: true }));
+    return { kind: "reply", texts: ["late"] };
+  };
+  launch(processor);
+  await vi.advanceTimersByTimeAsync(1700);
+  await worker?.stop();
+  expect(storage.getJob(key(1))).toMatchObject({ status: "queued", attempt: 1, lease_until: null });
+  expect(notices()).toEqual([]);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test("an expired lease without an attached processor parks once without a timer loop", async () => {
+  incoming(1);
+  const task = reserve();
+  restart();
+  const start = () => startQueue({ ...options, storage, transport: idle, processors: {}, maxHeavyOperations: 1, signal, now: Date.now, onError: vi.fn() });
+  worker = start();
+  expect(start).toThrow("Queue already active");
+  await vi.advanceTimersByTimeAsync(305000);
+  expect(storage.getJob(task.id)).toMatchObject({ status: "queued", attempt: 1, lease_until: null });
+  expect(vi.getTimerCount()).toBe(0);
+  expect(notices()).toEqual([]);
+});
+
+test.each(["generation", "exhausted", "member", "claim", "missing input"])("expired group checks %s before retry", (reason) => {
+  commit([message(1), message(2)]);
+  const task = reserve();
+  using db = new Database(path);
+  if (reason === "generation") {
+    db.exec("UPDATE conversations SET generation=generation+1");
+  }
+  if (reason === "exhausted") {
+    db.exec("UPDATE jobs SET attempt=3");
+  }
+  if (reason === "member") {
+    db.exec("UPDATE jobs SET attempt=2 WHERE leader_id IS NOT NULL");
+  }
+  if (reason === "missing input") {
+    db.exec("DELETE FROM messages WHERE source_message_id='2'");
+  }
+  if (reason === "claim") {
+    expect(storage.reactionDecision(ordinary, "2", 0, 1)).toBe(true);
+    expect(storage.claimOrdinaryReaction(ordinary, "2", 0)).toBe(true);
+  }
+  restart();
+  const queue = storage.queue(options);
+  const at = DELIVERY_TIME + 300000;
+  expect(queue.recover(at, []).status).toBe(reason === "generation" ? "cancelled" : "dead");
+  expect(queue.reserve(at + 10000, [])).toEqual({});
+  expect(queue.recover(at + 10000, [])).toEqual({});
+  expect(notices()).toHaveLength(reason === "generation" ? 0 : 1);
+  expect(storage.getJob(task.id)?.status).toEqual(storage.getJob(key(2))?.status);
+});
+
+test("live timed-out work cannot persist a late result when the timer callback is delayed", async () => {
+  incoming(1);
+  const processor = vi.fn<Processor>(async () => {
+    vi.setSystemTime(Date.now() + 300001);
+    return { kind: "reply", texts: ["expired"] };
+  });
+  launch(processor);
+  await vi.advanceTimersByTimeAsync(1010);
+  expect(storage.getJob(key(1))).toMatchObject({ error_code: "timeout", status: "queued" });
+  expect(storage.getOutbox(key(1))).toEqual([]);
+});
+
+test("an existing claim prevents repeat processing after a transient failure", () => {
+  incoming(1);
+  const task = reserve();
+  expect(storage.reactionDecision(ordinary, "1", 0, 1)).toBe(true);
+  expect(storage.claimOrdinaryReaction(ordinary, "1", 0)).toBe(true);
+  const queue = storage.queue(options);
+  queue.complete(task, undefined, DELIVERY_TIME, false, JOB_ERROR.TEMPORARY);
+  expect(storage.getJob(task.id)).toMatchObject({ status: "dead", error_code: "recovery_failed" });
+  expect(queue.reserve(DELIVERY_TIME + 3000, [])).toEqual({});
+});
+
+test.each(["pending", "sent", "sending"] as const)("queued job with preexisting %s output cannot regenerate", (state) => {
+  incoming(1);
+  const task = reserve();
+  const queue = prepare(task, ["saved"]);
+  using db = new Database(path);
+  db.exec("UPDATE jobs SET status='queued'");
+  db.prepare("UPDATE outbox SET state=?,sent_at=?").run(state, state === "sent" ? DELIVERY_TIME : null);
+  expect(queue.reserve(DELIVERY_TIME, [])).toEqual({ skip: true });
+  const expected = { pending: "ready", sent: "sent", sending: "uncertain" };
+  expect(storage.getJob(task.id)?.status).toBe(expected[state]);
+  expect(queue.takePart(DELIVERY_TIME, []).part?.content).toBe(state === "pending" ? "saved" : undefined);
+});
+
+test("an unconfirmed owner warning survives clear during send without restoring content", async () => {
+  incoming(1);
+  const task = reserve();
+  const queue = storage.queue(options);
+  queue.complete(task, undefined, DELIVERY_TIME);
+  const warning = queue.notifications.take(DELIVERY_TIME, []).notice;
+  if (!warning) {
+    throw new Error("missing warning");
+  }
+  storage.clearHistory(chat());
+  restart();
+  expect(storage.queue(options).notifications.recover(DELIVERY_TIME)).toBe(1);
+  expect(storage.queue(options).notifications.take(DELIVERY_TIME, [])).toEqual({});
+  expect(notices()).toMatchObject([{ state: "uncertain", attempts: 1 }]);
+  expect(storage.history(chat())).toEqual([]);
+});
+
+test("a private warning is never directed to an invalid numeric owner", () => {
+  incoming(1);
+  const task = reserve();
+  storage.queue(options).complete(task, undefined, DELIVERY_TIME);
+  using db = new Database(path);
+  db.exec("UPDATE notifications SET owner_id='-1'");
+  const queue = storage.queue({ ...options, ownerId: "-1" });
+  expect(queue.notifications.take(DELIVERY_TIME, [])).toEqual({ skip: true });
+  expect(notices()).toMatchObject([{ state: "cancelled", attempts: 0 }]);
+});
+
+test("a permanently refused service edit has no sendMessage fallback", async () => {
+  const [query] = commit([{ update_id: ++sequence, inline_query: { id: "q", from: owner, query: "query" } }]);
+  if (query?.effect?.kind !== "inline_query") {
+    throw new Error("missing query");
+  }
+  commit([{ update_id: ++sequence, chosen_inline_result: { from: owner, result_id: query.effect.resultId, inline_message_id: "target", query: "query" } }]);
+  const editInlineMessage = vi.fn(async () => {
+    throw new DeliveryRefusal();
+  });
+  const sendMessage = vi.fn();
+  const sendAdminMessage = vi.fn();
+  launch(
+    async () => {
+      throw new ProcessorFailure(JOB_ERROR.INVALID);
+    },
+    1,
+    { ...idle, editInlineMessage, sendMessage, sendAdminMessage },
+  );
+  await vi.advanceTimersByTimeAsync(10000);
+  expect(editInlineMessage).toHaveBeenCalledOnce();
+  expect(sendMessage).not.toHaveBeenCalled();
+  expect(sendAdminMessage).not.toHaveBeenCalled();
+  expect(notices()).toMatchObject([{ state: "dead", attempts: 1 }]);
+});
+
+test("a failed timeout write stops the worker and waits for the handler", async () => {
+  incoming(1);
+  const gate = Promise.withResolvers<void>();
+  const onError = vi.fn();
+  using db = new Database(path);
+  db.exec("CREATE TRIGGER timeout_failure BEFORE UPDATE OF error_code ON jobs WHEN NEW.error_code='timeout' BEGIN SELECT RAISE(ABORT,'private'); END");
+  const processor: Processor = async () => {
+    await gate.promise;
+    return { kind: "none" };
+  };
+  worker = startQueue({ ...options, storage, transport: idle, processors: { ordinary_text: processor }, processorTimeoutMs: 100, maxHeavyOperations: 1, signal, now: Date.now, onError });
+  await vi.advanceTimersByTimeAsync(1200);
+  gate.resolve();
+  await worker.stop();
+  expect(onError).toHaveBeenCalledOnce();
+  expect(storage.getJob(key(1))?.status).toBe("running");
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test("recovery cancels an invalid notification destination", async () => {
+  incoming(1);
+  const task = reserve();
+  storage.queue(options).complete(task, undefined, DELIVERY_TIME);
+  using db = new Database(path);
+  db.exec("UPDATE notifications SET owner_id='-1'");
+  const log = vi.fn();
+  worker = startQueue({ ...options, ownerId: "-1", storage, transport: idle, processors: {}, maxHeavyOperations: 1, signal, now: Date.now, log, onError: vi.fn() });
+  await vi.advanceTimersByTimeAsync(1100);
+  expect(log).toHaveBeenCalledWith("notification cancelled");
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test("more than 64 expired leases yield to the scheduler without spinning", async () => {
+  for (let index = 0; index < 65; index++) {
+    business(200 + index);
+    reserve();
+  }
+  const log = vi.fn();
+  worker = startQueue({ ...options, storage, transport: idle, processors: {}, maxHeavyOperations: 1, signal, now: Date.now, log, onError: vi.fn() });
+  await vi.advanceTimersByTimeAsync(305000);
+  using db = new Database(path);
+  expect(db.prepare("SELECT COUNT(*) AS count FROM jobs WHERE status='queued' AND attempt=1").get()?.count).toBe(65);
+  expect(log).toHaveBeenCalledWith(expect.stringContaining("recovery batch"));
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test("a second bot cannot commit a receipt for live work", () => {
+  incoming(1);
+  const task = reserve();
+  const queue = prepare(task, ["one"]);
+  const part = take();
+  storage.queue({ ...options, botId: "43" }).delivered(part, CONFIRMED, DELIVERY_TIME);
+  expect(storage.getJob(task.id)?.status).toBe("sending");
+  queue.delivered(part, CONFIRMED, DELIVERY_TIME);
+  expect(storage.getJob(task.id)?.status).toBe("sent");
+});
+
+test("a missing sender leaves an interrupted reservation uncertain", () => {
+  incoming(1);
+  const task = reserve();
+  prepare(task, ["one"]);
+  take();
+  using db = new Database(path);
+  db.exec("DELETE FROM outbox");
+  restart();
+  expect(storage.queue(options).recover(DELIVERY_TIME, []).status).toBe("uncertain");
+  expect(notices()).toMatchObject([{ reason: "unknown" }]);
 });

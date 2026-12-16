@@ -9,7 +9,7 @@ import { type AdminPolicy, DEFAULT_POLICY } from "./commands.ts";
 import { ACTION_TIMEOUT_MS, POLL_LIMIT, POLL_TIMEOUT_SECONDS, PRIVATE_CHAT } from "./constants.ts";
 import type { InlineAction } from "./events.ts";
 import { MESSAGE } from "./messages.ts";
-import { ALLOWED_UPDATES, botIdentity, normalizeBatch } from "./normalize.ts";
+import { ALLOWED_UPDATES, botIdentity, connectionSchema, normalizeBatch } from "./normalize.ts";
 
 const activeBots = new Set<string>();
 
@@ -36,6 +36,7 @@ type GatewayDependencies = {
   ownerId: string;
   policy?: AdminPolicy;
   processors?: Processors;
+  processorTimeoutMs?: number;
   maxHeavyOperations?: number;
   now?: () => number;
   log?: (event: string) => void;
@@ -76,10 +77,9 @@ export class TelegramGateway {
 
       activeBots.add(botId);
       activeBot = botId;
-      const { processors, maxHeavyOperations = 1 } = this.dependencies;
-      if (processors && Object.values(processors).some(Boolean)) {
-        worker = startQueue({ storage, transport, processors, maxHeavyOperations, policy, botId, ownerId, now, signal, onError: () => failure.abort() });
-      }
+      const { processors = {}, maxHeavyOperations = 1, processorTimeoutMs } = this.dependencies;
+
+      const verified = new Set<string>();
       log("telegram polling initialized");
 
       while (!signal.aborted) {
@@ -104,7 +104,7 @@ export class TelegramGateway {
           }
 
           recover = cursor !== undefined && fresh - cursor.updated_at >= POLLING_RECOVERY_MS;
-          const options: PollingRequest = { timeout: POLL_TIMEOUT_SECONDS, limit: POLL_LIMIT, allowed_updates: ALLOWED_UPDATES };
+          const options: PollingRequest = { timeout: worker ? POLL_TIMEOUT_SECONDS : 0, limit: POLL_LIMIT, allowed_updates: ALLOWED_UPDATES };
           if (offset !== undefined && !recover) {
             options.offset = offset;
           }
@@ -120,6 +120,20 @@ export class TelegramGateway {
         const receivedAt = now();
         const batch = normalizeBatch(raw, botId, ownerId, receivedAt, me.data.username);
         if (batch.length === 0) {
+          // Drain the committed prefix before resuming any stored work.
+          const id = !worker && storage.pendingConnection(botId, verified);
+          if (id) {
+            const check = AbortSignal.any([signal, AbortSignal.timeout(ACTION_TIMEOUT_MS)]);
+            const connection = connectionSchema.safeParse(await transport.getBusinessConnection?.(id, check));
+            if (!connection.success || connection.data.id !== id || String(connection.data.user.id) !== ownerId || connection.data.user.is_bot) {
+              throw new TelegramFailure("business access not verified");
+            }
+            storage.refreshConnection(botId, { connectionId: id, ownerId, enabled: connection.data.is_enabled, rights: connection.data.rights ?? {} }, now());
+            verified.add(id);
+            continue;
+          }
+          verified.clear();
+          worker ??= startQueue({ storage, transport, processors, maxHeavyOperations, processorTimeoutMs, policy, botId, ownerId, now, signal, log, onError: () => failure.abort() });
           continue;
         }
 

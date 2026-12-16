@@ -62,6 +62,12 @@ export const MAX_REPLY_PARTS = 5;
 export const MERGE_DEFAULTS = { mergeWindowMs: SECOND_MS, mergeMaxWaitMs: 5 * SECOND_MS };
 export const RESULT = { REPLY: "reply", NONE: "none", HANDOFF: "handoff" } as const;
 export const JOB_ERROR = {
+  TIMEOUT: "timeout",
+  TEMPORARY: "temporary",
+  UNAVAILABLE: "unavailable",
+  EXHAUSTED: "exhausted",
+  RECOVERY: "recovery_failed",
+  OUTPUT: "invalid_result",
   INVALID: "invalid_input",
   PROCESSOR: "processor_failed",
   REFUSED: "refused",
@@ -69,3 +75,8 @@ export const JOB_ERROR = {
   REACTION_REFUSED: "reaction_refused",
   REACTION_UNKNOWN: "reaction_uncertain",
 } as const;
+
+export const PROCESSOR_TIMEOUT_MS = 5 * MINUTE_MS;
+export const RETRY_DELAYS = [2 * SECOND_MS, 8 * SECOND_MS];
+export const MAX_ATTEMPTS = RETRY_DELAYS.length + 1;
+export const NOTICE = { REQUEST: "request", INLINE: "inline", BUSINESS: "business", PARTIAL: "partial", UNKNOWN: "unknown", REFUSED: "refused" } as const;

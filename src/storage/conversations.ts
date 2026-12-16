@@ -43,6 +43,11 @@ const CANCEL_PENDING_OUTPUT = `
     AND job_id IN (SELECT id FROM jobs WHERE conversation_id = ?)
 `;
 
+const CANCEL_NOTICES = `
+  UPDATE notifications SET state='cancelled',finished_at=?
+  WHERE state='pending' AND job_id IN (SELECT id FROM jobs WHERE conversation_id=? AND generation<?)
+`;
+
 const CANCEL_OLD_JOBS = `
   UPDATE jobs
   SET status = CASE WHEN ${DELIVERY_COMPLETE} THEN 'sent' ELSE 'cancelled' END,
@@ -138,6 +143,7 @@ export function conversationStore(database: Database, maxInteractions: number, m
     const row = get(database, INCREMENT_GENERATION, now, id);
     const conversation = conversationRow.parse(row);
 
+    run(database, CANCEL_NOTICES, now, id, conversation.generation);
     run(database, CANCEL_PENDING_OUTPUT, conversation.generation, id);
     run(database, CANCEL_OLD_JOBS, now, id, conversation.generation);
 

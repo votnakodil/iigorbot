@@ -1,11 +1,14 @@
-import { JOB_TYPE } from "../constants.ts";
+import { JOB_ERROR, JOB_TYPE, PROCESSOR_TIMEOUT_MS } from "../constants.ts";
 import type { AdminPolicy } from "../preferences.ts";
 import type { Outbox, Storage } from "../storage/index.ts";
+import type { Notification } from "../storage/notifications.ts";
 import type { TelegramTransport } from "../telegram/api.ts";
 import { typingController } from "../telegram/typing.ts";
 import { dispatch } from "./dispatcher.ts";
-import { type Processor, type Processors, type Task, validateResult } from "./processor.ts";
+import { notify } from "./notifications.ts";
+import { type Processor, ProcessorFailure, type Processors, type Task, validateResult } from "./processor.ts";
 
+const activeWorkers = new Set<string>();
 const DELIVERY_LIMIT = 4;
 const BATCH_LIMIT = 64;
 
@@ -19,11 +22,16 @@ type Options = {
   ownerId: string;
   now: () => number;
   signal: AbortSignal;
+  processorTimeoutMs?: number | undefined;
+  log?: (event: string) => void;
   onError: () => void;
 };
 
 export function startQueue(options: Options) {
   const { storage, transport, processors, maxHeavyOperations, signal, now } = options;
+  if (activeWorkers.has(options.botId)) {
+    throw new Error("Queue already active");
+  }
   const types = Object.values(JOB_TYPE).filter((type) => typeof processors[type] === "function");
   const queue = storage.queue({ ...options, types });
   const typing = typingController(transport, now, queue.isCurrent, maxHeavyOperations);
@@ -33,6 +41,12 @@ export function startQueue(options: Options) {
   let timer: NodeJS.Timeout | undefined;
   let scheduled: NodeJS.Immediate | undefined;
   let stopped = false;
+  let failed = false;
+  let initializing = true;
+  let released = false;
+  activeWorkers.add(options.botId);
+  const timeout = options.processorTimeoutMs ?? PROCESSOR_TIMEOUT_MS;
+  const log = options.log ?? (() => {});
 
   function cancel() {
     stopped = true;
@@ -42,7 +56,12 @@ export function startQueue(options: Options) {
   }
 
   function fail() {
+    if (failed) {
+      return;
+    }
+    failed = true;
     cancel();
+    log("queue storage failure");
     options.onError();
   }
 
@@ -71,37 +90,110 @@ export function startQueue(options: Options) {
     const stopTyping = typing(task, abort);
     let result: ReturnType<typeof validateResult> | undefined;
 
+    let failure: string = JOB_ERROR.PROCESSOR;
+    let timedOut = false;
+    const expires = now() + timeout;
+    function expire() {
+      if (!abort.aborted) {
+        timedOut = true;
+        controller.abort();
+        log("processor timeout");
+        try {
+          queue.markTimeout(task);
+        } catch {
+          fail();
+        }
+      }
+    }
+    const deadline = setTimeout(expire, timeout);
+
     try {
       const output = await processor(structuredClone(task), abort);
-      if (!abort.aborted) {
+      if (!abort.aborted && now() < expires) {
+        failure = JOB_ERROR.OUTPUT;
         result = validateResult(task, output);
       }
-    } catch {
-      // Never persist exception messages or rejected model output.
+    } catch (error) {
+      if (error instanceof ProcessorFailure) {
+        failure = error.code;
+      }
     } finally {
+      if (now() >= expires) {
+        expire();
+      }
+      clearTimeout(deadline);
       stopTyping();
     }
-    queue.complete(task, result, now(), abort.aborted);
+    if (failed) {
+      return;
+    }
+    // The active slot stays occupied until the processor actually settles.
+    if (shutdown.signal.aborted && !timedOut) {
+      queue.interrupt(task, now());
+    } else {
+      queue.complete(task, timedOut ? undefined : result, now(), abort.aborted && !timedOut, timedOut ? JOB_ERROR.TIMEOUT : failure);
+    }
   }
 
   async function deliver(part: Outbox) {
     const delivery = await dispatch(part, transport, shutdown.signal);
-    queue.delivered(part, delivery, now());
+    if (!failed) {
+      queue.delivered(part, delivery, now());
+    }
+  }
+
+  async function sendNotice(notice: Notification) {
+    const state = await notify(notice, transport, shutdown.signal);
+    if (failed) {
+      return;
+    }
+    queue.notifications.settle(notice.batch, state, now());
+    log(`notification state=${state} count=${notice.count}`);
   }
 
   function pump() {
     scheduled = undefined;
     try {
+      const initial = initializing;
+      if (initializing) {
+        initializing = false;
+        log("recovery started");
+        const interrupted = queue.notifications.recover(now());
+        log(`notifications uncertain=${interrupted}`);
+      }
       for (const { task, controller } of processing.values()) {
         if (!controller.signal.aborted && !queue.isCurrent(task, now())) {
           controller.abort();
         }
       }
 
+      const counts = { queued: 0, cancelled: 0, uncertain: 0, other: 0 };
       for (let count = 0; count < BATCH_LIMIT && !stopped; count++) {
         const busy = [...active.keys()];
-        let next: number | undefined;
+        const recovery = queue.recover(now(), busy);
+        if (recovery.skip) {
+          const status = recovery.status;
+          if (status === "queued" || status === "cancelled" || status === "uncertain") {
+            counts[status]++;
+          } else {
+            counts.other++;
+          }
+          continue;
+        }
+        let next = recovery.at;
         if (active.size - processing.size < DELIVERY_LIMIT) {
+          const pending = queue.notifications.take(now(), busy);
+          if (pending.skip) {
+            log("notification cancelled");
+            continue;
+          }
+          if (pending.notice) {
+            track(pending.chatId, sendNotice(pending.notice));
+            continue;
+          }
+          if (pending.at !== undefined) {
+            next = Math.min(next ?? Infinity, pending.at);
+          }
           const output = queue.takePart(now(), busy);
           if (output.skip) {
             continue;
@@ -110,7 +202,9 @@ export function startQueue(options: Options) {
             track(output.chatId, deliver(output.part));
             continue;
           }
-          next = output.at;
+          if (output.at !== undefined) {
+            next = Math.min(next ?? Infinity, output.at);
+          }
         }
 
         if (processing.size < maxHeavyOperations && types.length) {
@@ -131,11 +225,15 @@ export function startQueue(options: Options) {
           }
         }
 
+        if (initial || Object.values(counts).some(Boolean)) {
+          log(`recovery complete ${JSON.stringify(counts)}`);
+        }
         if (next !== undefined) {
           timer = setTimeout(wake, Math.max(1, Math.min(2_147_483_647, next - now())));
         }
         return;
       }
+      log(`recovery batch ${JSON.stringify(counts)}`);
       wake();
     } catch {
       fail();
@@ -153,6 +251,10 @@ export function startQueue(options: Options) {
     signal.removeEventListener("abort", cancel);
     cancel();
     await Promise.allSettled(active.values());
+    if (!released) {
+      released = true;
+      activeWorkers.delete(options.botId);
+    }
   }
 
   return { wake, stop };

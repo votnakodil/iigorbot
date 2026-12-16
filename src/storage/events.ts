@@ -8,6 +8,10 @@ import type { Jobs } from "./jobs.ts";
 import type { UpdateInput } from "./models.ts";
 import type { AdminStore } from "./settings.ts";
 
+const ACTIVE_WORK = `
+  SELECT 1 FROM jobs WHERE conversation_id=? AND generation=? AND leader_id IS NULL
+    AND status IN ('queued','running','ready','sending') AND (outcome IS NULL OR outcome='reply') LIMIT 1
+`;
 const INLINE_LIFETIME_MS = 15 * MINUTE_MS;
 
 const inlinePayload = zod.object({
@@ -116,7 +120,12 @@ export function eventStore(database: Database, conversations: Conversations, job
       }
       if (event.direction === MESSAGE_DIRECTION.MANUAL) {
         if (!event.edited && run(database, RECORD_MANUAL_REPLY, chat.id, event.messageId).changes) {
+          const generation = chat.generation;
           conversations.pauseBusiness(chat.id, now, event.date);
+          // A delayed manual reply still invalidates work queued before downtime.
+          if (conversations.conversation(chat.id).generation === generation && get(database, ACTIVE_WORK, chat.id, generation)) {
+            conversations.invalidateConversation(chat.id, now);
+          }
         }
         return;
       }

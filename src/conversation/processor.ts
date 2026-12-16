@@ -1,6 +1,6 @@
 import type { ReactionTypeEmoji } from "grammy/types";
 import { z as zod } from "zod";
-import { CONVERSATION_MODE, INTENT, JOB_TYPE, MAX_GROUP_SIZE, MAX_REPLY_PARTS, RESULT } from "../constants.ts";
+import { CONVERSATION_MODE, INTENT, type JOB_ERROR, JOB_TYPE, MAX_GROUP_SIZE, MAX_REPLY_PARTS, RESULT } from "../constants.ts";
 import type { AudioInput } from "../interactions.ts";
 import type { Conversation, Outbox } from "../storage/models.ts";
 import { validReaction } from "../telegram/api.ts";
@@ -83,4 +83,15 @@ export function validateResult(task: Task, value: unknown) {
     throw new Error("Missing action");
   }
   return { kind: parsed.kind, intent: parsed.intent, actions };
+}
+
+type FailureCode = (typeof JOB_ERROR)["TEMPORARY" | "UNAVAILABLE" | "TIMEOUT" | "INVALID" | "PROCESSOR" | "OUTPUT"];
+
+export class ProcessorFailure extends Error {
+  readonly code: FailureCode;
+
+  constructor(code: FailureCode) {
+    super(code);
+    this.code = code;
+  }
 }
