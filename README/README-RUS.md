@@ -7,7 +7,7 @@
 [![grammY](https://img.shields.io/badge/grammY-Telegram-229ED9?style=flat&logo=telegram&logoColor=white)](https://grammy.dev/)
 [![SQLite](https://img.shields.io/badge/SQLite-WAL-003B57?style=flat&logo=sqlite&logoColor=white)](https://sqlite.org/)
 [![llama.cpp](https://img.shields.io/badge/llama.cpp-GGUF-6554C0?style=flat)](https://github.com/ggml-org/llama.cpp)
-[![Qwen](https://img.shields.io/badge/Qwen3.5-2B-615CED?style=flat)](https://huggingface.co/Qwen/Qwen3.5-2B)
+[![Qwen](https://img.shields.io/badge/Qwen3.5-4B-615CED?style=flat)](https://huggingface.co/Qwen/Qwen3.5-4B)
 [![Speaches](https://img.shields.io/badge/Speaches-STT-0F766E?style=flat)](https://speaches.ai/)
 [![Zod](https://img.shields.io/badge/Zod-408AFF?style=flat&logo=zod&logoColor=white)](https://zod.dev/)
 [![pnpm](https://img.shields.io/badge/pnpm-F69220?style=flat&logo=pnpm&logoColor=white)](https://pnpm.io/)
@@ -75,7 +75,7 @@
 | Runtime | Node.js LTS |
 | Telegram | grammY · Long Polling |
 | Хранилище | SQLite · WAL |
-| AI inference | llama.cpp · Qwen3.5-2B |
+| AI inference | llama.cpp · Qwen3.5-4B |
 | Распознавание речи | Speaches |
 | Инструменты | Tavily · Wikipedia · DeepL |
 | Валидация | Zod |
@@ -89,17 +89,17 @@
 
 | Параметр | Конфигурация |
 | --- | --- |
-| Модель | Qwen3.5-2B |
+| Модель | Qwen3.5-4B |
 | Квантизация | Q4_K_M |
 | Формат | GGUF |
-| Модальности | Text + Vision |
-| Vision projector | Q8_0 |
+| Модальности | Текст |
+| Vision projector | Не подключён |
 | Inference | llama.cpp · CPU |
 | Контекст | 4096 токенов |
 | CPU-потоки | 2 |
 | Параллельные генерации | 1 |
 | Thinking | Disabled |
-| Лимит RAM | 3,2 ГиБ |
+| Лимит RAM | 4 ГиБ |
 | API | OpenAI-compatible |
 
 Локальная генерация используется по умолчанию. Внешние инструменты имеют независимые разрешения.
@@ -159,7 +159,7 @@ iigorbot/
 
 ### 03 · AI & Tools
 
-- [x] Интеграция Qwen3.5-2B через llama.cpp
+- [x] Интеграция Qwen3.5-4B через llama.cpp
 - [x] Persona, стиль общения и структурированные решения
 - [ ] Контекст диалога и изоляция памяти
 - [ ] Анализ фотографий через локальную модель и транскрибация голосовых через Speaches

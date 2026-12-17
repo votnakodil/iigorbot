@@ -7,7 +7,7 @@
 [![grammY](https://img.shields.io/badge/grammY-Telegram-229ED9?style=flat&logo=telegram&logoColor=white)](https://grammy.dev/)
 [![SQLite](https://img.shields.io/badge/SQLite-WAL-003B57?style=flat&logo=sqlite&logoColor=white)](https://sqlite.org/)
 [![llama.cpp](https://img.shields.io/badge/llama.cpp-GGUF-6554C0?style=flat)](https://github.com/ggml-org/llama.cpp)
-[![Qwen](https://img.shields.io/badge/Qwen3.5-2B-615CED?style=flat)](https://huggingface.co/Qwen/Qwen3.5-2B)
+[![Qwen](https://img.shields.io/badge/Qwen3.5-4B-615CED?style=flat)](https://huggingface.co/Qwen/Qwen3.5-4B)
 [![Speaches](https://img.shields.io/badge/Speaches-STT-0F766E?style=flat)](https://speaches.ai/)
 [![Zod](https://img.shields.io/badge/Zod-408AFF?style=flat&logo=zod&logoColor=white)](https://zod.dev/)
 [![pnpm](https://img.shields.io/badge/pnpm-F69220?style=flat&logo=pnpm&logoColor=white)](https://pnpm.io/)
@@ -75,7 +75,7 @@ The default reaction probability is 70% of suitable messages in supported modes.
 | Runtime | Node.js LTS |
 | Telegram | grammY · Long Polling |
 | Storage | SQLite · WAL |
-| AI inference | llama.cpp · Qwen3.5-2B |
+| AI inference | llama.cpp · Qwen3.5-4B |
 | Speech recognition | Speaches |
 | External tools | Tavily · Wikipedia · DeepL |
 | Validation | Zod |
@@ -89,17 +89,17 @@ The default reaction probability is 70% of suitable messages in supported modes.
 
 | Parameter | Configuration |
 | --- | --- |
-| Model | Qwen3.5-2B |
+| Model | Qwen3.5-4B |
 | Quantization | Q4_K_M |
 | Format | GGUF |
-| Modalities | Text + Vision |
-| Vision projector | Q8_0 |
+| Modalities | Text |
+| Vision projector | Not configured |
 | Inference | llama.cpp · CPU |
 | Context window | 4096 tokens |
 | CPU threads | 2 |
 | Parallel generations | 1 |
 | Thinking | Disabled |
-| RAM limit | 3.2 GiB |
+| RAM limit | 4 GiB |
 | API | OpenAI-compatible |
 
 Local inference is the default. External tools have independent access permissions.
@@ -159,7 +159,7 @@ iigorbot/
 
 ### 03 · AI & Tools
 
-- [x] Qwen3.5-2B integration through llama.cpp
+- [x] Qwen3.5-4B integration through llama.cpp
 - [x] Persona, communication style and structured decisions
 - [ ] Conversation context and memory isolation
 - [ ] Local image understanding and voice transcription through Speaches

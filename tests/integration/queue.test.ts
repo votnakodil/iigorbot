@@ -1941,10 +1941,10 @@ test("reconciles an uncertain part of a ready reply without dispatching its tail
   expect(storage.getJob(task.id)?.status).toBe("uncertain");
 });
 
-const ai = createTextProcessors({ apiUrl: "http://iigorbot-ai:8080/v1", modelId: "Qwen3.5-2B", contextTokens: 4096, timeoutMs: 120000 });
+const ai = createTextProcessors({ apiUrl: "http://iigorbot-ai:8080/v1", modelId: "Qwen3.5-4B", contextTokens: 4096, timeoutMs: 120000 });
 
 function completionResponse(decision: unknown = { kind: "reply", intent: "continue", answer: "готово" }) {
-  return Response.json({ model: "Qwen3.5-2B", choices: [{ message: { role: "assistant", content: JSON.stringify(decision) }, finish_reason: "stop" }] });
+  return Response.json({ model: "Qwen3.5-4B", choices: [{ message: { role: "assistant", content: JSON.stringify(decision) }, finish_reason: "stop" }] });
 }
 
 test("one generation per merged group, only Queue retries after 2 and 8 seconds", async () => {
@@ -2011,7 +2011,7 @@ test("application routes merged updates through the default AI processor and moc
     .mockResolvedValueOnce([])
     .mockReturnValue(pending.promise);
   const sendMessage = vi.fn(async (_: unknown, text: string) => ({ message_id: 100, chat: { id: 100 }, text }));
-  const environment = { ...validEnvironment, AI_API_URL: "http://iigorbot-ai:8080/v1", AI_MODEL_ID: "Qwen3.5-2B", TELEGRAM_OWNER_USER_ID: "100", SQLITE_PATH: path };
+  const environment = { ...validEnvironment, AI_API_URL: "http://iigorbot-ai:8080/v1", AI_MODEL_ID: "Qwen3.5-4B", TELEGRAM_OWNER_USER_ID: "100", SQLITE_PATH: path };
   const running = runApplication({ environment, signal: controller.signal, transportFactory: () => ({ getMe, getUpdates, sendMessage }), log: () => {} });
   await vi.advanceTimersByTimeAsync(1200);
   controller.abort();
