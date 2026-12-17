@@ -11,8 +11,7 @@ const entry = fileURLToPath(new URL("../../src/main.ts", import.meta.url));
 function run(environment: NodeJS.ProcessEnv, cwd?: string) {
   const temporaryDirectory = cwd ?? mkdtempSync(join(tmpdir(), "iigorbot-config-test-"));
   try {
-    const env = { ...environment, NODE_V8_COVERAGE: process.env.NODE_V8_COVERAGE };
-    return spawnSync(process.execPath, ["--env-file-if-exists=.env", entry], { env, cwd: temporaryDirectory, encoding: "utf8" });
+    return spawnSync(process.execPath, [entry], { env: environment, cwd: temporaryDirectory, encoding: "utf8" });
   } finally {
     if (cwd === undefined) {
       rmSync(temporaryDirectory, { recursive: true, force: true });
@@ -25,8 +24,7 @@ test("initializes with synthetic configuration", () => {
 
   expect(result.status).toBe(0);
   expect(result.stdout).toContain("iigorbot initialized");
-  expect(result.stderr).not.toContain(validEnvironment.TELEGRAM_BOT_TOKEN);
-  expect(result.stderr).not.toContain("Invalid or missing configuration");
+  expect(result.stderr).toBe("");
 });
 
 test("exits nonzero on missing configuration", () => {
@@ -81,7 +79,9 @@ test("initializes and reopens a temporary SQLite file", () => {
   const cwd = mkdtempSync(join(tmpdir(), "iigorbot-main-"));
   try {
     const environment = { ...validEnvironment, SQLITE_PATH: join(cwd, "data", "test.sqlite") };
-    expect(run(environment, cwd).status).toBe(0);
+    const started = run(environment, cwd);
+    expect(started.status).toBe(0);
+    expect(started.stderr).toBe("");
     expect(existsSync(environment.SQLITE_PATH)).toBe(true);
     expect(run(environment, cwd).status).toBe(0);
   } finally {

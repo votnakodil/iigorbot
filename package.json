@@ -9,8 +9,8 @@
   "packageManager": "pnpm@12.29.0",
   "scripts": {
     "build": "tsc --project tsconfig.json",
-    "start": "node --env-file-if-exists=.env dist/main.js",
-    "dev": "node --env-file-if-exists=.env src/main.ts",
+    "start": "node dist/main.js",
+    "dev": "node src/main.ts",
     "typecheck": "tsc --project tsconfig.test.json",
     "lint": "biome lint .",
     "format": "biome format --write .",
