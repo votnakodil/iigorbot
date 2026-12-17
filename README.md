@@ -160,7 +160,7 @@ iigorbot/
 ### 03 · AI & Tools
 
 - [x] Qwen3.5-2B integration through llama.cpp
-- [ ] Persona, communication style and structured decisions
+- [x] Persona, communication style and structured decisions
 - [ ] Conversation context and memory isolation
 - [ ] Local image understanding and voice transcription through Speaches
 - [ ] Tavily, Wikipedia and DeepL integration

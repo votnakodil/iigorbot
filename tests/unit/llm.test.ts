@@ -143,8 +143,8 @@ test.each(["ordinary", "business", "inline"] as const)("adapts %s tasks without 
     messages: ["первая", "вторая"].map((text, index) => ({ messageId: String(index + 1), text, date: index })),
     ...(mode === "inline" ? { type: JOB_TYPE.INLINE, inlineId: "inline-id" } : { type: mode === "business" ? JOB_TYPE.BUSINESS : JOB_TYPE.ORDINARY }),
   };
-  const decision = { kind: "reply", intent: "continue", texts: ["ответ"], ...(mode === "ordinary" ? { reactions: [] } : {}) };
-  request.mockResolvedValueOnce(Response.json({ ...completion, choices: [{ ...choice, message: { ...message, content: JSON.stringify(decision) } }] }));
+  const decision = { kind: "reply", intent: "continue", texts: ["ответ"] };
+  request.mockResolvedValueOnce(Response.json({ ...completion, choices: [{ ...choice, message: { ...message, content: JSON.stringify({ kind: "reply", intent: "continue", answer: "ответ" }) } }] }));
   const output = await processors[task.type](task, controller.signal);
   expect(output).toEqual(decision);
   expect(validateResult(task, output).actions[0]?.destination).toMatchObject(conversation);
@@ -168,16 +168,41 @@ test.each([
   const processor = createTextProcessors(config).ordinary_text;
   const conversation = { mode: "ordinary", id: "private-chat", bot_id: "42", scope_id: "12", connection_id: "", state: "active", generation: 4, manual_until: null, updated_at: 0 } as const;
   const task = { type: JOB_TYPE.ORDINARY, id: "secret-job", attempt: 1, conversation, messages: [{ text, date: 0, messageId: "77" }] } satisfies Task;
-  const content = JSON.stringify({ kind: "reply", intent: "continue", texts: ["ответ"], reactions: [], destination: "other" });
+  const content = JSON.stringify({ kind: "reply", intent: "continue", answer: "ответ", destination: "other" });
   request.mockResolvedValueOnce(Response.json({ ...completion, choices: [{ ...choice, message: { ...message, content } }] }));
   await expect(processor(task, controller.signal)).rejects.toMatchObject({ code: JOB_ERROR.OUTPUT });
   expect(request).toHaveBeenCalledOnce();
   const body = JSON.parse(String(request.mock.calls[0]?.[1]?.body));
   expect(body.messages).toEqual([
     { role: "system", content: expect.not.stringContaining(text) },
-    { role: "user", content: JSON.stringify(text) },
+    { role: "user", content: text },
   ]);
-  expect(body.response_format).toMatchObject({ type: "json_schema", json_schema: { strict: true, schema: { additionalProperties: false, required: ["kind", "intent", "reactions", "texts"] } } });
+  expect(body.response_format).toMatchObject({
+    type: "json_schema",
+    json_schema: { strict: true, schema: { additionalProperties: false, required: expect.arrayContaining(["answer", "kind", "intent"]) } },
+  });
   expect(body).not.toHaveProperty("tools");
   expect(JSON.stringify(body)).not.toContain("secret-job");
+});
+
+test.each([
+  ["Как узнать версию приложения?", false, "Answer the question"],
+  ["ура, победа", true, "close friend"],
+  ["сегодня умер питомец", false, "близкого друга"],
+  ["напиши двумя сообщениями", false, "two separate"],
+] as const)("selects only the relevant instruction and action schema for %s", async (text, reactions, rule) => {
+  vi.stubGlobal("fetch", request);
+  const conversation = { mode: "ordinary", id: "chat", bot_id: "42", scope_id: "12", connection_id: "", state: "active", generation: 4, manual_until: null, updated_at: 0 } as const;
+  const task = { type: JOB_TYPE.ORDINARY, id: "job", attempt: 1, conversation, messages: [{ text, date: 0, messageId: "77" }] } satisfies Task;
+  const content = JSON.stringify({ kind: "reply", intent: "continue", answer: rule === "two separate" ? ["ответ", "ещё"] : "ответ", ...(reactions ? { reactions: [] } : {}) });
+  request.mockResolvedValueOnce(Response.json({ ...completion, choices: [{ ...choice, message: { ...message, content } }] }));
+  const result = await createTextProcessors(config).ordinary_text(task, controller.signal);
+  expect(result).toMatchObject({ kind: "reply", texts: rule === "two separate" ? ["ответ", "ещё"] : ["ответ"] });
+  expect(request).toHaveBeenCalledOnce();
+  const body = JSON.parse(String(request.mock.calls[0]?.[1]?.body));
+  expect(body.messages[0].content).toContain(rule);
+  expect(body.messages[1]).toEqual({ role: "user", content: text });
+  const schema = body.response_format.json_schema.schema;
+  expect(Object.keys(schema.properties)[0]).toBe("answer");
+  expect(schema.required.includes("reactions")).toBe(reactions);
 });

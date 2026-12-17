@@ -1943,7 +1943,7 @@ test("reconciles an uncertain part of a ready reply without dispatching its tail
 
 const ai = createTextProcessors({ apiUrl: "http://iigorbot-ai:8080/v1", modelId: "Qwen3.5-2B", contextTokens: 4096, timeoutMs: 120000 });
 
-function completionResponse(decision: unknown = { kind: "reply", intent: "continue", texts: ["готово"], reactions: [] }) {
+function completionResponse(decision: unknown = { kind: "reply", intent: "continue", answer: "готово" }) {
   return Response.json({ model: "Qwen3.5-2B", choices: [{ message: { role: "assistant", content: JSON.stringify(decision) }, finish_reason: "stop" }] });
 }
 
@@ -2031,24 +2031,25 @@ test("a misrouted voice task never reaches the text model", async () => {
 });
 
 test("one merged AI decision delivers both parts in order before reacting to the second message", async () => {
-  const decision = { kind: "reply", intent: "wind_down", texts: ["круто", "поздравляю"], reactions: [{ index: 2, emoji: "🎉" }] };
+  const decision = { kind: "reply", intent: "wind_down", answer: "круто<next>поздравляю", reactions: [{ index: 2, emoji: "🎉" }] };
   using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse(decision));
   const delivered: string[] = [];
   const sendMessage = async (_: unknown, text: string) => ({ message_id: 100 + delivered.push(text), chat: { id: 100 }, text });
   const setMessageReaction = vi.fn(async () => true);
   incoming(1);
-  incoming(2, 100);
+  vi.setSystemTime(base + 100);
+  commit([message(2, "ура, победа!")]);
   launch(ai.ordinary_text, 1, { ...idle, sendMessage, setMessageReaction });
   await vi.advanceTimersByTimeAsync(10000);
   expect(request).toHaveBeenCalledOnce();
-  expect(delivered).toEqual(decision.texts);
+  expect(delivered).toEqual(["круто", "поздравляю"]);
   expect(setMessageReaction).toHaveBeenCalledWith({ mode: "ordinary", chatId: "100", messageId: "2" }, "🎉", expect.anything());
   expect(storage.getConversation(ordinary)?.state).toBe("winding_down");
-  expect(storage.getOutbox(key(1)).map((part) => part.content)).toEqual([...decision.texts, "🎉"]);
+  expect(storage.getOutbox(key(1)).map((part) => part.content)).toEqual(["круто", "поздравляю", "🎉"]);
 });
 
 test("invalid structured output is terminal and never becomes a silent success", async () => {
-  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse({ kind: "reply", texts: ["bad"], destination: "other" }));
+  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse({ kind: "reply", answer: "bad", destination: "other" }));
   incoming(1);
   launch(ai.ordinary_text);
   await vi.advanceTimersByTimeAsync(12000);
@@ -2061,7 +2062,7 @@ test("AI Business decision keeps the prefix in transport and the prior state on 
   using request = vi
     .spyOn(globalThis, "fetch")
     .mockResolvedValueOnce(new Response(null, { status: 503 }))
-    .mockResolvedValueOnce(completionResponse({ kind: "reply", intent: "continue", texts: ["привет"] }));
+    .mockResolvedValueOnce(completionResponse({ kind: "reply", intent: "continue", answer: "привет" }));
   const identity = business();
   const calls: unknown[] = [];
   const transport = createTelegramTransport(validEnvironment.TELEGRAM_BOT_TOKEN, async (url, init) => {
@@ -2081,7 +2082,7 @@ test("AI Business decision keeps the prefix in transport and the prior state on 
 });
 
 test("one structured inline response maps to a single edit", async () => {
-  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse({ kind: "reply", intent: "continue", texts: ["привет", "опоздаю"] }));
+  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse({ kind: "reply", intent: "continue", answer: "привет<next>опоздаю" }));
   const [query] = commit([{ update_id: ++sequence, inline_query: { id: "q", from: owner, query: "inline" } }]);
   if (query?.effect?.kind !== "inline_query") {
     throw new Error("invalid query");
@@ -2095,8 +2096,8 @@ test("one structured inline response maps to a single edit", async () => {
 });
 
 test.each([{ reactionsEnabled: false }, { reactionProbability: 0 }])("disabled Ordinary proposals use a text-only grammar %#", async (fields) => {
-  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse({ kind: "reply", intent: "continue", texts: ["ok"] }));
-  incoming(1);
+  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse({ kind: "reply", intent: "continue", answer: "ok" }));
+  commit([message(1, "ура!")]);
   const queue = storage.queue({ ...options, policy: { ...policy, ...fields } });
   const task = queue.reserve(DELIVERY_TIME, []).task;
   if (!task) {
@@ -2118,4 +2119,20 @@ test("a structured handoff pauses Business without a synthetic answer", async ()
   expect(request).toHaveBeenCalledOnce();
   expect(storage.getConversation(identity)?.manual_until).toBe(DELIVERY_TIME + 300000);
   expect(storage.getOutbox(task.id)).toEqual([]);
+});
+
+test.each(["до завтра, спокойной ночи", "Спасибо! До встречи.", "спокойной ночи!", "до свидания"])("ends an unambiguous farewell without inference: %s", async (farewell) => {
+  const identity = business();
+  const task = reserve();
+  storage.queue(options).complete(task, validateResult(task, { kind: "none" }), DELIVERY_TIME);
+  vi.setSystemTime(DELIVERY_TIME);
+  const processor = vi.fn<Processor>(async () => ({ kind: "handoff" }));
+  launch(processor);
+  commit([peerText(farewell)]);
+  await vi.advanceTimersByTimeAsync(1100);
+  expect(processor).not.toHaveBeenCalled();
+  expect(storage.getConversation(identity)).toMatchObject({ state: "closed", manual_until: null });
+  commit([peerText("спасибо! а как дела?")]);
+  await vi.advanceTimersByTimeAsync(1100);
+  expect(processor).toHaveBeenCalledOnce();
 });

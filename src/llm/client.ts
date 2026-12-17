@@ -8,7 +8,7 @@ import { MAX_TEXT_LENGTH } from "../telegram/constants.ts";
 type Message = { role: "system" | "user"; content: string };
 const MAX_TOKENS = 256;
 const TEMPLATE_RESERVE = 64;
-const SAMPLING = { temperature: 0.35, top_p: 0.9, top_k: 20, presence_penalty: 0.3 };
+const SAMPLING = { temperature: 0, top_p: 1, top_k: 20, presence_penalty: 0 };
 const tokens = zod.int().nonnegative();
 const usage = zod.object({ prompt_tokens: tokens, completion_tokens: tokens, total_tokens: tokens });
 const thinking = /<\/?think(?:ing)?\b/i;

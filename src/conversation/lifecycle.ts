@@ -16,12 +16,17 @@ export function nextState(state: State, intent: Intent): State {
 }
 
 // Only an entire, unambiguous acknowledgement can skip processing.
-const ACKNOWLEDGEMENT = /^(?:спасибо|ок|хорошо,? понял|до свидания|пока)[.!…]*$/iu;
+const ACKNOWLEDGEMENT = /^(?:спасибо(?: это вс[её])?|это вс[её]|благодарю|ок|хорошо(?: понял)?|вс[её] понятно|вс[её] понял[аи]?|понял[аи]?)[.!…]*$/iu;
+const FAREWELL = /^(?:до свидания|пока|до завтра|спокойной ночи|доброй ночи|до встречи|всего доброго)[.!…]*$/iu;
 
 export function acknowledgement(task: Task) {
   const { state } = task.conversation;
-  if (task.type !== JOB_TYPE.BUSINESS || state === CONVERSATION_STATE.IDLE || !task.messages.every(({ text }) => ACKNOWLEDGEMENT.test(text.trim()))) {
+  if (task.type !== JOB_TYPE.BUSINESS || state === CONVERSATION_STATE.IDLE) {
     return undefined;
   }
-  return state === CONVERSATION_STATE.ACTIVE ? INTENT.WIND_DOWN : INTENT.CLOSE;
+  const phrases = task.messages.flatMap(({ text }) => text.trim().split(/[,!….\n]+\s*/u)).filter(Boolean);
+  if (!phrases.length || !phrases.every((phrase) => ACKNOWLEDGEMENT.test(phrase) || FAREWELL.test(phrase))) {
+    return undefined;
+  }
+  return state === CONVERSATION_STATE.ACTIVE && !phrases.some((phrase) => FAREWELL.test(phrase)) ? INTENT.WIND_DOWN : INTENT.CLOSE;
 }
