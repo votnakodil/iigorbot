@@ -1943,8 +1943,8 @@ test("reconciles an uncertain part of a ready reply without dispatching its tail
 
 const ai = createTextProcessors({ apiUrl: "http://iigorbot-ai:8080/v1", modelId: "Qwen3.5-2B", contextTokens: 4096, timeoutMs: 120000 });
 
-function completionResponse() {
-  return Response.json({ model: "Qwen3.5-2B", choices: [{ message: { role: "assistant", content: "готово" }, finish_reason: "stop" }] });
+function completionResponse(decision: unknown = { kind: "reply", intent: "continue", texts: ["готово"], reactions: [] }) {
+  return Response.json({ model: "Qwen3.5-2B", choices: [{ message: { role: "assistant", content: JSON.stringify(decision) }, finish_reason: "stop" }] });
 }
 
 test("one generation per merged group, only Queue retries after 2 and 8 seconds", async () => {
@@ -1959,7 +1959,7 @@ test("one generation per merged group, only Queue retries after 2 and 8 seconds"
   launch(ai.ordinary_text, 1, { ...idle, sendMessage });
   await vi.advanceTimersByTimeAsync(1100);
   expect(request).toHaveBeenCalledOnce();
-  expect(JSON.parse(String(request.mock.calls[0]?.[1]?.body)).messages[1].content).toBe("1\n2");
+  expect(JSON.parse(String(request.mock.calls[0]?.[1]?.body)).messages[1].content).toBe('"1"\n"2"');
   await vi.advanceTimersByTimeAsync(2000);
   expect(request).toHaveBeenCalledTimes(2);
   await vi.advanceTimersByTimeAsync(8000);
@@ -2028,4 +2028,94 @@ test("a misrouted voice task never reaches the text model", async () => {
   const task: Task = { ...reserve(), type: JOB_TYPE.TRANSCRIBE, audio: { kind: "voice", messageId: "1", file_id: "synthetic" } };
   await expect(ai.ordinary_text(task, signal)).rejects.toMatchObject({ code: JOB_ERROR.INVALID });
   expect(request).not.toHaveBeenCalled();
+});
+
+test("one merged AI decision delivers both parts in order before reacting to the second message", async () => {
+  const decision = { kind: "reply", intent: "wind_down", texts: ["круто", "поздравляю"], reactions: [{ index: 2, emoji: "🎉" }] };
+  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse(decision));
+  const delivered: string[] = [];
+  const sendMessage = async (_: unknown, text: string) => ({ message_id: 100 + delivered.push(text), chat: { id: 100 }, text });
+  const setMessageReaction = vi.fn(async () => true);
+  incoming(1);
+  incoming(2, 100);
+  launch(ai.ordinary_text, 1, { ...idle, sendMessage, setMessageReaction });
+  await vi.advanceTimersByTimeAsync(10000);
+  expect(request).toHaveBeenCalledOnce();
+  expect(delivered).toEqual(decision.texts);
+  expect(setMessageReaction).toHaveBeenCalledWith({ mode: "ordinary", chatId: "100", messageId: "2" }, "🎉", expect.anything());
+  expect(storage.getConversation(ordinary)?.state).toBe("winding_down");
+  expect(storage.getOutbox(key(1)).map((part) => part.content)).toEqual([...decision.texts, "🎉"]);
+});
+
+test("invalid structured output is terminal and never becomes a silent success", async () => {
+  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse({ kind: "reply", texts: ["bad"], destination: "other" }));
+  incoming(1);
+  launch(ai.ordinary_text);
+  await vi.advanceTimersByTimeAsync(12000);
+  expect(request).toHaveBeenCalledOnce();
+  expect(storage.getOutbox(key(1))).toEqual([]);
+  expect(storage.getJob(key(1))).toMatchObject({ status: "dead", error_code: JOB_ERROR.OUTPUT });
+});
+
+test("AI Business decision keeps the prefix in transport and the prior state on retry", async () => {
+  using request = vi
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockResolvedValueOnce(completionResponse({ kind: "reply", intent: "continue", texts: ["привет"] }));
+  const identity = business();
+  const calls: unknown[] = [];
+  const transport = createTelegramTransport(validEnvironment.TELEGRAM_BOT_TOKEN, async (url, init) => {
+    const body = JSON.parse((init as { body: string }).body);
+    if (String(url).endsWith("/sendMessage")) {
+      calls.push(body);
+      return Response.json({ ok: true, result: { message_id: 9, chat: { id: 200 }, business_connection_id: "biz", text: body.text } });
+    }
+    return Response.json({ ok: true, result: true });
+  });
+  launch(ai.business_text, 1, { ...idle, sendMessage: transport.sendMessage });
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(request.mock.calls[0]?.[1]?.body).toBe(request.mock.calls[1]?.[1]?.body);
+  expect(calls).toEqual([{ chat_id: "200", business_connection_id: "biz", text: "AI-ассистент: привет" }]);
+  expect(storage.getConversation(identity)?.state).toBe("active");
+});
+
+test("one structured inline response maps to a single edit", async () => {
+  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse({ kind: "reply", intent: "continue", texts: ["привет", "опоздаю"] }));
+  const [query] = commit([{ update_id: ++sequence, inline_query: { id: "q", from: owner, query: "inline" } }]);
+  if (query?.effect?.kind !== "inline_query") {
+    throw new Error("invalid query");
+  }
+  commit([{ update_id: ++sequence, chosen_inline_result: { from: owner, result_id: query.effect.resultId, inline_message_id: "target", query: "inline" } }]);
+  const editInlineMessage = vi.fn(async () => true);
+  launch(ai.inline_text, 1, { ...idle, editInlineMessage });
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(request).toHaveBeenCalledOnce();
+  expect(editInlineMessage.mock.calls).toEqual([["target", "привет\n\nопоздаю", expect.anything()]]);
+});
+
+test.each([{ reactionsEnabled: false }, { reactionProbability: 0 }])("disabled Ordinary proposals use a text-only grammar %#", async (fields) => {
+  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse({ kind: "reply", intent: "continue", texts: ["ok"] }));
+  incoming(1);
+  const queue = storage.queue({ ...options, policy: { ...policy, ...fields } });
+  const task = queue.reserve(DELIVERY_TIME, []).task;
+  if (!task) {
+    throw new Error("missing task");
+  }
+  expect(task.reactionsEnabled).toBe(false);
+  const result = await ai.ordinary_text(task, signal);
+  const body = JSON.parse(String(request.mock.calls[0]?.[1]?.body));
+  expect(body.response_format.json_schema.schema.properties).not.toHaveProperty("reactions");
+  expect(validateResult(task, result).actions).toHaveLength(1);
+});
+
+test("a structured handoff pauses Business without a synthetic answer", async () => {
+  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse({ kind: "handoff" }));
+  const identity = business();
+  const task = reserve();
+  const result = await ai.business_text(task, signal);
+  storage.queue(options).complete(task, validateResult(task, result), DELIVERY_TIME);
+  expect(request).toHaveBeenCalledOnce();
+  expect(storage.getConversation(identity)?.manual_until).toBe(DELIVERY_TIME + 300000);
+  expect(storage.getOutbox(task.id)).toEqual([]);
 });

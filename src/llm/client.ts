@@ -6,15 +6,23 @@ import { ProcessorFailure } from "../conversation/processor.ts";
 import { MAX_TEXT_LENGTH } from "../telegram/constants.ts";
 
 type Message = { role: "system" | "user"; content: string };
-const maxTokens = 256;
-const templateReserve = 64;
+const MAX_TOKENS = 256;
+const TEMPLATE_RESERVE = 64;
+const SAMPLING = { temperature: 0.35, top_p: 0.9, top_k: 20, presence_penalty: 0.3 };
 const tokens = zod.int().nonnegative();
 const usage = zod.object({ prompt_tokens: tokens, completion_tokens: tokens, total_tokens: tokens });
 const thinking = /<\/?think(?:ing)?\b/i;
 const replyText = zod.string().trim().min(1).max(MAX_TEXT_LENGTH);
 const content = replyText.refine((text) => !thinking.test(text));
 const noReasoning = zod.literal("").nullish();
-const message = zod.object({ role: zod.literal("assistant"), content, reasoning_content: noReasoning, reasoning: noReasoning, tool_calls: zod.never().optional() });
+const message = zod.object({
+  role: zod.literal("assistant"),
+  content,
+  reasoning_content: noReasoning,
+  reasoning: noReasoning,
+  tool_calls: zod.never().optional(),
+  function_call: zod.never().optional(),
+});
 const choice = zod.object({ finish_reason: zod.literal("stop"), message });
 const completion = zod.object({ model: zod.string().min(1), choices: zod.tuple([choice]), usage: usage.optional() });
 
@@ -72,16 +80,16 @@ async function readCompletion(response: Response) {
   return completion.safeParse(JSON.parse(Buffer.concat(chunks).toString("utf8")));
 }
 
-export async function completeText(config: AppConfig["ai"], messages: Message[], signal: AbortSignal) {
+export async function completeText(config: AppConfig["ai"], messages: Message[], signal: AbortSignal, responseFormat?: object) {
   const { apiUrl, modelId, contextTokens, timeoutMs } = config;
   const url = endpoint(apiUrl);
   // UTF-8 bytes conservatively bound text tokens. Reserve space for the two-turn template.
   const inputBytes = messages.reduce((size, item) => size + Buffer.byteLength(item.content), 0);
-  if (inputBytes + templateReserve + maxTokens > contextTokens || messages.some((item) => !item.content.trim() || item.content.includes("<|"))) {
+  if (inputBytes + TEMPLATE_RESERVE + MAX_TOKENS > contextTokens || messages.some((item) => !item.content.trim() || item.content.includes("<|"))) {
     throw new ProcessorFailure(JOB_ERROR.INVALID);
   }
 
-  const request = { model: modelId, messages, max_tokens: maxTokens, stream: false };
+  const request = { model: modelId, messages, max_tokens: MAX_TOKENS, stream: false, ...(responseFormat && { ...SAMPLING, response_format: responseFormat }) };
   const headers = { "Content-Type": "application/json" };
   const timeout = AbortSignal.timeout(timeoutMs);
   const abort = AbortSignal.any([signal, timeout]);
@@ -104,7 +112,7 @@ export async function completeText(config: AppConfig["ai"], messages: Message[],
       throw new ProcessorFailure(JOB_ERROR.INVALID);
     }
     const counts = result.usage;
-    if (counts && (counts.completion_tokens > maxTokens || counts.total_tokens > contextTokens || counts.prompt_tokens + counts.completion_tokens !== counts.total_tokens)) {
+    if (counts && (counts.completion_tokens > MAX_TOKENS || counts.total_tokens > contextTokens || counts.prompt_tokens + counts.completion_tokens !== counts.total_tokens)) {
       throw new ProcessorFailure(JOB_ERROR.OUTPUT);
     }
     return result.choices[0].message.content;

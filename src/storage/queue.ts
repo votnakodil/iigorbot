@@ -11,13 +11,14 @@ import type { Conversations } from "./conversations.ts";
 import { all, get, run } from "./database.ts";
 import { DELIVERY_COMPLETE, GROUP, HAS_OUTPUT, type Jobs } from "./jobs.ts";
 import { atomic } from "./migrations.ts";
-import { type Conversation, conversationIdentity, type Job, jobRow, type Outbox, outboxRow } from "./models.ts";
+import { type Conversation, conversationIdentity, conversationRow, type Job, jobRow, type Outbox, outboxRow } from "./models.ts";
 import { notificationStore } from "./notifications.ts";
 import type { reactionStore } from "./reactions.ts";
 import type { AdminStore } from "./settings.ts";
 
 type Stores = { conversations: Conversations; jobs: Jobs; settings: AdminStore; reactions: ReturnType<typeof reactionStore> };
 export type QueueOptions = { processorTimeoutMs?: number | undefined; log?: (event: string) => void; botId: string; ownerId: string; policy: AdminPolicy; types: Task["type"][] };
+const initialState = zod.object({ previousState: conversationRow.shape.state });
 const deliveryIntent = zod.object({ intent: zod.enum(INTENT) });
 const CONFIRMED_REPLY = `SELECT 1 FROM jobs WHERE id=? AND ${DELIVERY_COMPLETE}`;
 const inputMessage = zod.object({ messageId: zod.string().min(1), text: zod.string(), date: zod.int() });
@@ -343,6 +344,12 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
         return { skip: true };
       }
       if (task.type === JOB_TYPE.BUSINESS || task.type === JOB_TYPE.ORDINARY) {
+        const saved = initialState.safeParse(job.payload);
+        task.previousState = saved.success ? saved.data.previousState : chat.state;
+        if (!saved.success) {
+          run(database, "UPDATE jobs SET payload=json_set(payload, '$.previousState', ?) WHERE id=?", chat.state, job.id);
+        }
+        task.reactionsEnabled = task.type === JOB_TYPE.ORDINARY && !!reactionRate();
         task.conversation = transition(chat, INTENT.CONTINUE, now);
       }
       return { task };

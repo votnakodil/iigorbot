@@ -13,7 +13,7 @@ type Input =
   | { type: typeof JOB_TYPE.INLINE; messages: InputMessage[]; inlineId: string }
   | { type: typeof JOB_TYPE.TRANSCRIBE; audio: AudioInput };
 
-export type Task = Input & { id: string; attempt: number; conversation: Conversation };
+export type Task = Input & { id: string; attempt: number; conversation: Conversation; previousState?: Conversation["state"]; reactionsEnabled?: boolean };
 
 const reaction = zod.strictObject({ messageId: zod.string().regex(POSITIVE_ID), emoji: zod.custom<ReactionTypeEmoji["emoji"]>(validReaction) });
 
