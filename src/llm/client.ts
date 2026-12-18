@@ -11,18 +11,11 @@ const TEMPLATE_RESERVE = 64;
 const SAMPLING = { temperature: 0, top_p: 1, top_k: 20, presence_penalty: 0 };
 const tokens = zod.int().nonnegative();
 const usage = zod.object({ prompt_tokens: tokens, completion_tokens: tokens, total_tokens: tokens });
-const thinking = /<\/?think(?:ing)?\b/i;
+const thinking = /^\s*<\/?think(?:ing)?\b/i;
 const replyText = zod.string().trim().min(1).max(MAX_TEXT_LENGTH);
 const content = replyText.refine((text) => !thinking.test(text));
 const noReasoning = zod.literal("").nullish();
-const message = zod.object({
-  role: zod.literal("assistant"),
-  content,
-  reasoning_content: noReasoning,
-  reasoning: noReasoning,
-  tool_calls: zod.never().optional(),
-  function_call: zod.never().optional(),
-});
+const message = zod.strictObject({ role: zod.literal("assistant"), content, reasoning_content: noReasoning, reasoning: noReasoning });
 const choice = zod.object({ finish_reason: zod.literal("stop"), message });
 const completion = zod.object({ model: zod.string().min(1), choices: zod.tuple([choice]), usage: usage.optional() });
 

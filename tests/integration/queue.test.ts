@@ -1943,7 +1943,7 @@ test("reconciles an uncertain part of a ready reply without dispatching its tail
 
 const ai = createTextProcessors({ apiUrl: "http://iigorbot-ai:8080/v1", modelId: "Qwen3.5-4B", contextTokens: 4096, timeoutMs: 120000 });
 
-function completionResponse(decision: unknown = { kind: "reply", intent: "continue", answer: "готово" }) {
+function completionResponse(decision: unknown = { kind: "reply", intent: "continue", texts: ["готово"], reactions: [] }) {
   return Response.json({ model: "Qwen3.5-4B", choices: [{ message: { role: "assistant", content: JSON.stringify(decision) }, finish_reason: "stop" }] });
 }
 
@@ -2031,7 +2031,7 @@ test("a misrouted voice task never reaches the text model", async () => {
 });
 
 test("one merged AI decision delivers both parts in order before reacting to the second message", async () => {
-  const decision = { kind: "reply", intent: "wind_down", answer: "круто<next>поздравляю", reactions: [{ index: 2, emoji: "🎉" }] };
+  const decision = { kind: "reply", intent: "wind_down", texts: ["круто", "поздравляю"], reactions: [{ index: 2, emoji: "🎉" }] };
   using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse(decision));
   const delivered: string[] = [];
   const sendMessage = async (_: unknown, text: string) => ({ message_id: 100 + delivered.push(text), chat: { id: 100 }, text });
@@ -2049,7 +2049,7 @@ test("one merged AI decision delivers both parts in order before reacting to the
 });
 
 test("invalid structured output is terminal and never becomes a silent success", async () => {
-  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse({ kind: "reply", answer: "bad", destination: "other" }));
+  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse({ kind: "reply", texts: ["bad"], intent: "continue", reactions: [], destination: "other" }));
   incoming(1);
   launch(ai.ordinary_text);
   await vi.advanceTimersByTimeAsync(12000);
@@ -2062,7 +2062,7 @@ test("AI Business decision keeps the prefix in transport and the prior state on 
   using request = vi
     .spyOn(globalThis, "fetch")
     .mockResolvedValueOnce(new Response(null, { status: 503 }))
-    .mockResolvedValueOnce(completionResponse({ kind: "reply", intent: "continue", answer: "привет" }));
+    .mockResolvedValueOnce(completionResponse({ kind: "reply", intent: "continue", texts: ["привет"] }));
   const identity = business();
   const calls: unknown[] = [];
   const transport = createTelegramTransport(validEnvironment.TELEGRAM_BOT_TOKEN, async (url, init) => {
@@ -2082,7 +2082,7 @@ test("AI Business decision keeps the prefix in transport and the prior state on 
 });
 
 test("one structured inline response maps to a single edit", async () => {
-  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse({ kind: "reply", intent: "continue", answer: "привет<next>опоздаю" }));
+  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse({ kind: "reply", texts: ["привет", "опоздаю"] }));
   const [query] = commit([{ update_id: ++sequence, inline_query: { id: "q", from: owner, query: "inline" } }]);
   if (query?.effect?.kind !== "inline_query") {
     throw new Error("invalid query");
@@ -2096,7 +2096,7 @@ test("one structured inline response maps to a single edit", async () => {
 });
 
 test.each([{ reactionsEnabled: false }, { reactionProbability: 0 }])("disabled Ordinary proposals use a text-only grammar %#", async (fields) => {
-  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse({ kind: "reply", intent: "continue", answer: "ok" }));
+  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse({ kind: "reply", intent: "continue", texts: ["ok"] }));
   commit([message(1, "ура!")]);
   const queue = storage.queue({ ...options, policy: { ...policy, ...fields } });
   const task = queue.reserve(DELIVERY_TIME, []).task;
@@ -2135,4 +2135,44 @@ test.each(["до завтра, спокойной ночи", "Спасибо! Д
   commit([peerText("спасибо! а как дела?")]);
   await vi.advanceTimersByTimeAsync(1100);
   expect(processor).toHaveBeenCalledOnce();
+});
+test("malformed model decision resolves an Inline placeholder exactly once", async () => {
+  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse({ kind: "handoff", destination: "other" }));
+  chooseInlineResult();
+  const editInlineMessage = vi.fn(async () => true);
+  const sendMessage = vi.fn();
+  launch(ai.inline_text, 1, { ...idle, editInlineMessage, sendMessage });
+  await vi.advanceTimersByTimeAsync(12000);
+  expect(request).toHaveBeenCalledOnce();
+  expect(sendMessage).not.toHaveBeenCalled();
+  expect(editInlineMessage.mock.calls).toEqual([["target", "Не удалось подготовить ответ.", expect.anything()]]);
+});
+
+test("Business keeps a playful deflection in its own dialog without reactions", async () => {
+  const joke = "могу только отправить голубя, и тот в отпуске";
+  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse({ kind: "reply", intent: "continue", texts: [joke] }));
+  const identity = business();
+  commit([peerText("Встретимся вечером?")]);
+  const sendMessage = vi.fn(async (_: unknown, text: string) => ({ message_id: 9, chat: { id: 200 }, business_connection_id: "biz", text }));
+  const setMessageReaction = vi.fn();
+  launch(ai.business_text, 1, { ...idle, sendMessage, setMessageReaction });
+  await vi.advanceTimersByTimeAsync(4000);
+  expect(request).toHaveBeenCalledOnce();
+  expect(sendMessage).toHaveBeenCalledExactlyOnceWith({ mode: "business", chatId: "200", connectionId: "biz" }, joke, expect.anything());
+  expect(setMessageReaction).not.toHaveBeenCalled();
+  expect(storage.getConversation(identity)).toMatchObject({ state: "active", manual_until: null });
+});
+
+test("a request to stop can pause Business without sending a last reply", async () => {
+  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse({ kind: "handoff" }));
+  const identity = business();
+  commit([peerText("Больше не связывайтесь со мной")]);
+  const sendMessage = vi.fn();
+  launch(ai.business_text, 1, { ...idle, sendMessage });
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(storage.getConversation(identity)?.manual_until).toBeGreaterThan(Date.now());
+  commit([peerText("Эй")]);
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(request).toHaveBeenCalledOnce();
+  expect(sendMessage).not.toHaveBeenCalled();
 });

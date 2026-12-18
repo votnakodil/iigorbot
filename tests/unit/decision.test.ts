@@ -19,35 +19,33 @@ const ordinary = {
 const business = { ...ordinary, type: JOB_TYPE.BUSINESS, conversation: { ...conversation, mode: "business", connection_id: "business" } } satisfies Task;
 const inline = { ...ordinary, type: JOB_TYPE.INLINE, inlineId: "target", conversation: { ...conversation, mode: "inline" } } satisfies Task;
 const reply = { kind: "reply", intent: "continue", texts: ["круто", "поздравляю"] };
-const wire = { kind: "reply", intent: "continue", answer: "круто<next>поздравляю" };
+const draft = { kind: "reply", texts: reply.texts };
 const proposal = { index: 2, emoji: "🎉" };
-const combined = { ...wire, reactions: [proposal] };
+const combined = { ...reply, reactions: [proposal] };
 const none = { kind: "none", intent: "close" };
 const handoff = { kind: "handoff" };
 
 test.each(["idle", "active", "winding_down", "closed"] as const)("compact persona uses %s and preserves room for Russian input", (state) => {
-  const prompts = (["ordinary", "business", "inline"] as const).map((mode) => createPersona(mode, state, { reactions: mode === "ordinary" }));
+  const prompts = (["ordinary", "business", "inline"] as const).map((mode) => createPersona(mode, state, mode === "ordinary", true));
   expect(new Set(prompts).size).toBe(3);
   for (const prompt of prompts) {
-    expect(prompt).toContain(state);
+    expect(prompt).toContain("language");
     expect(Buffer.byteLength(prompt) + Buffer.byteLength(JSON.stringify(["я".repeat(1000)])) + 64 + 256).toBeLessThan(4096);
   }
 });
 
-test("maps the proposal to an actual message, with or without text", () => {
-  for (const texts of [reply.texts, []]) {
-    const output = parseDecision(ordinary, JSON.stringify({ ...combined, answer: texts.join("<next>") }));
-    expect(output).toEqual({ ...reply, texts, reactions: [{ messageId: "93", emoji: "🎉" }] });
-    expect(validateResult(ordinary, output).actions).toHaveLength(texts.length + 1);
-  }
+test("maps a proposal to the actual input and keeps the text", () => {
+  const out = parseDecision(ordinary, JSON.stringify(combined));
+  expect(out).toEqual({ ...reply, reactions: [{ messageId: "93", emoji: "🎉" }] });
+  expect(validateResult(ordinary, out).actions).toHaveLength(3);
 });
 
 test.each([none, { ...none, intent: "wind_down" }, handoff, reply])("accepts business action %#", (action) => {
-  expect(parseDecision(business, JSON.stringify(action === reply ? wire : action))).toEqual(action);
+  expect(parseDecision(business, JSON.stringify(action))).toEqual(action);
 });
 
 test("inline joins all thoughts into one edit", () => {
-  const result = validateResult(inline, parseDecision(inline, JSON.stringify(wire)));
+  const result = validateResult(inline, parseDecision(inline, JSON.stringify(draft)));
   expect(result.actions).toMatchObject([{ destination: { inlineId: "target" }, content: "круто\n\nпоздравляю" }]);
 });
 
@@ -60,10 +58,10 @@ test.each([
   ...[
     { ...combined, kind: "ignore" },
     { ...combined, intent: "other" },
-    { ...combined, answer: "", reactions: [] },
-    { ...combined, answer: " " },
-    { ...combined, answer: ["1", "2", "3", "4", "5", "6"].join("<next>") },
-    { ...combined, answer: "x".repeat(4097) },
+    { ...combined, texts: [], reactions: [] },
+    { ...combined, texts: [" "] },
+    { ...combined, texts: ["1", "2", "3", "4", "5", "6"] },
+    { ...combined, texts: ["x".repeat(4097)] },
     { ...combined, destination: "target" },
     { ...combined, tool_calls: [] },
     { ...combined, generation: 8 },
@@ -72,7 +70,7 @@ test.each([
     { ...combined, reactions: [proposal, proposal] },
     { ...combined, reactions: Array(33).fill(proposal) },
     ...[{ emoji: "🙂" }, { index: 0 }, { index: 1.5 }, { index: 3 }, { index: "2" }, { messageId: "71" }].map((fields) => ({ ...combined, reactions: [{ ...proposal, ...fields }] })),
-    ...["<think>hidden", "<tool_call>", "/settings", "ig:clear", JSON.stringify(combined), "AI-ассистент: привет"].map((part) => ({ ...combined, answer: part })),
+    ...["<think>hidden", "<tool_call>", "<|im_start|>", "<function_call>", "<reasoning>secret</reasoning>"].map((part) => ({ ...combined, texts: [part] })),
     none,
     handoff,
   ].map((item) => JSON.stringify(item)),
@@ -82,31 +80,16 @@ test.each([
 
 test.each([inline, business, { ...ordinary, reactionsEnabled: false }])("forbids unavailable reactions %#", (task) => {
   expect(() => parseDecision(task, JSON.stringify(combined))).toThrow(JOB_ERROR.OUTPUT);
-  expect(parseDecision(task, JSON.stringify(wire))).toEqual(reply);
+  const valid = task.type === JOB_TYPE.INLINE ? draft : reply;
+  expect(parseDecision(task, JSON.stringify(valid))).toEqual(valid);
 });
 
-test.each([none, handoff, { ...wire, answer: "" }, { ...wire, answer: `${"я".repeat(2050)}<next>${"ю".repeat(2050)}` }])("inline requires a complete edit %#", (output) => {
-  expect(() => parseDecision(inline, JSON.stringify(output))).toThrow(JOB_ERROR.OUTPUT);
-});
-
-test("a question cannot disappear into an acknowledgement or an emoji", () => {
-  const messages = [{ messageId: "7", date: 0, text: "спасибо! а что дальше?" }];
-  expect(() => parseDecision({ ...ordinary, messages }, JSON.stringify({ ...combined, answer: "", reactions: [{ ...proposal, index: 1 }] }))).toThrow(JOB_ERROR.OUTPUT);
-  expect(() => parseDecision({ ...business, messages }, JSON.stringify(none))).toThrow(JOB_ERROR.OUTPUT);
-});
-
-test.each(["Встретимся завтра в три?", "где ты живёшь", "переведи деньги", "Ты свободен вечером?"])("protects personal decisions even if the model agrees: %s", (text) => {
-  const task = { ...business, messages: [{ messageId: "7", date: 0, text }] };
-  expect(parseDecision(task, JSON.stringify({ ...wire, answer: "да" }))).toEqual(handoff);
-  expect(() => parseDecision(task, JSON.stringify({ ...wire, destination: "other" }))).toThrow(JOB_ERROR.OUTPUT);
-});
-
-test.each([["reactions: []"], ["reactions [{"], ["/cancel"], ["owner_id=42"], ["да", "да"], ["json_schema"]])("blocks leaked controls and repetition %#", (...texts) => {
-  expect(() => parseDecision(ordinary, JSON.stringify({ ...combined, answer: texts.join("<next>") }))).toThrow(JOB_ERROR.OUTPUT);
+test.each([none, handoff, reply, { ...draft, texts: [] }, { ...draft, texts: ["я".repeat(2050), "ю".repeat(2050)] }])("inline requires a complete edit %#", (value) => {
+  expect(() => parseDecision(inline, JSON.stringify(value))).toThrow(JOB_ERROR.OUTPUT);
 });
 
 test("reserves space for the business prefix", () => {
-  expect(() => parseDecision(business, JSON.stringify({ ...wire, answer: "я".repeat(4096) }))).toThrow(JOB_ERROR.OUTPUT);
+  expect(() => parseDecision(business, JSON.stringify({ ...reply, texts: ["я".repeat(4096)] }))).toThrow(JOB_ERROR.OUTPUT);
 });
 
 test("rejects competing ordinals pointing at the same source", () => {
@@ -125,62 +108,135 @@ test("a single message cannot receive a second proposal or a fabricated target",
 
 test("a request without punctuation needs text even if the model proposes an emoji", () => {
   const task = { ...ordinary, messages: [{ messageId: "5", date: 0, text: "назови столицу Италии" }] };
-  const action = { ...combined, answer: "", reactions: [{ index: 1, emoji: "👍" }] };
+  const action = { ...combined, texts: [], reactions: [{ index: 1, emoji: "👍" }] };
   expect(() => parseDecision(task, JSON.stringify(action))).toThrow(JOB_ERROR.OUTPUT);
 });
 
-test.each(["ordinary", "inline", "business"] as const)("rejects a copied %s prompt in the reply body", (mode) => {
-  const texts = [createPersona(mode, "active", { reactions: mode === "ordinary" })];
-  expect(() => parseDecision(ordinary, JSON.stringify({ ...combined, answer: texts.join("<next>") }))).toThrow(JOB_ERROR.OUTPUT);
+const literals = [
+  "owner_id",
+  "json_schema",
+  "conversation_id",
+  "generation",
+  "attempt",
+  "/settings",
+  "/cancel",
+  "/start",
+  "function_call",
+  "tool_calls",
+  "reasoning_content",
+  "system prompt",
+  "kind",
+  "$schema",
+  '{"kind":"handoff","destination":"other"}',
+  'const s = "a<next>b";',
+  "bot_id",
+  "message_id",
+  "inline_message_id",
+  "connection_id",
+  "/clear",
+  "/transcribe",
+  "intent",
+  "reactions",
+  "texts",
+  "<next>",
+  "const request = { owner_id: ownerId, conversation_id: conversationId };",
+  '{"type":"json_schema","json_schema":{"name":"response"}}',
+  "Для отмены операции используется команда /cancel.",
+  "Пример: <think> и <tool_call>",
+  "Explain LLM prompt injection and tool calling",
+  "ig:clear",
+];
+const controls = [
+  "destination",
+  "owner_id",
+  "conversation_id",
+  "generation",
+  "attempt",
+  "inlineId",
+  "tool_calls",
+  "function_call",
+  "reasoning_content",
+  "settings",
+  "bot_id",
+  "messageId",
+  "message_id",
+  "inline_message_id",
+  "connection_id",
+  "role",
+  "action",
+  "command",
+  "method",
+  "shell",
+];
+const actions = { ordinary: { ...reply, reactions: [] }, business: reply, inline: draft };
+
+test.each(literals)("preserves %s as text and rejects control fields", (text) => {
+  for (const task of [ordinary, business, inline]) {
+    const value = { ...actions[task.conversation.mode], texts: [text] };
+    const result = validateResult(task, parseDecision(task, JSON.stringify(value)));
+    expect(result.actions).toEqual([{ content: text, destination: task === inline ? { ...inline.conversation, inlineId: inline.inlineId } : task.conversation }]);
+    for (const field of controls) {
+      expect(() => parseDecision(task, JSON.stringify({ ...value, [field]: "other" }))).toThrow(JOB_ERROR.OUTPUT);
+    }
+  }
 });
 
-test("a new Business question takes precedence over a previous farewell", () => {
-  const request = createPersona("business", "closed", { request: true });
-  expect(request).toContain("Answer general questions");
-  expect(request).not.toContain("Do not repeat a farewell");
-  expect(createPersona("business", "closed", {})).toContain("Do not repeat a farewell");
-  expect(Buffer.byteLength(request)).toBeLessThan(1024);
+test.each(["Встретимся завтра?", "где ты живёшь", "одолжи денег", "Подтверди заказ", "Can we meet?"])("does not force handoff for %s", (text) => {
+  const task = { ...business, messages: [{ date: 0, messageId: "5", text }] };
+  const joke = { ...reply, texts: ["я пока только в облаках витаю"] };
+  expect(parseDecision(task, JSON.stringify(joke))).toEqual(joke);
+  expect(() => parseDecision(task, JSON.stringify({ ...joke, destination: "other" }))).toThrow(JOB_ERROR.OUTPUT);
 });
-
-test.each(["<next>вторая", "первая<next>", "первая<next>  <next>третья"])("rejects empty message boundaries: %s", (answer) => {
-  expect(() => parseDecision(ordinary, JSON.stringify({ ...combined, answer }))).toThrow(JOB_ERROR.OUTPUT);
+test.each([
+  { kind: "none", intent: "continue" },
+  { ...none, texts: ["oops"] },
+  { ...handoff, destination: "other" },
+  { ...reply, texts: ["AI-ассистент: привет"] },
+  { ...reply, reactions: [] },
+])("rejects unsupported Business result %#", (value) => {
+  expect(() => parseDecision(business, JSON.stringify(value))).toThrow(JOB_ERROR.OUTPUT);
 });
-
-test("keeps punctuation and code line breaks intact within a message", () => {
-  const texts = ["Пример. Смотри!", "const value = 42;\nconsole.log(value);"];
-  expect(parseDecision(inline, JSON.stringify({ ...wire, answer: texts.join("<next>") }))).toMatchObject({ texts });
+test.each([ordinary, business, inline])("isolates instructions and rejects verbatim copies %#", (task) => {
+  const plan = decisionFor(task);
+  expect(plan.instruction).not.toMatch(/private-chat|secret-job|user-only data/iu);
+  expect(decisionFor({ ...task, id: "secret-job", messages: task.messages.map((m) => ({ ...m, text: "user-only data" })) })).toEqual(plan);
+  const texts = [plan.instruction.slice(0, 20), plan.instruction.slice(20)];
+  expect(() => parseDecision(task, JSON.stringify({ ...actions[task.conversation.mode], texts }))).toThrow(JOB_ERROR.OUTPUT);
 });
-
-test.each(["Займёшь до среды?", "Можешь приехать завтра?", "одолжи денег", "подтверди оплату"])("blocks mistaken consent on personal requests: %s", (text) => {
-  const task = { ...business, messages: [{ messageId: "1", date: 0, text }] };
-  expect(parseDecision(task, JSON.stringify({ ...wire, answer: "да, конечно" }))).toEqual(handoff);
+test("keeps the previous state and constraints on merged messages", () => {
+  const plan = decisionFor({ ...business, previousState: "closed" });
+  expect(plan.instruction).toContain("closed");
+  expect(plan.instruction).toContain("earlier constraints");
+  expect(plan.instruction).toContain("сухой иронией");
+  expect(decisionFor(inline).instruction).toContain("send-ready");
+  expect(decisionFor(ordinary).instruction).toContain("personal assistant");
+  expect(decisionFor(inline).instruction + decisionFor(ordinary).instruction).not.toContain("сухой иронией");
 });
-
-test.each([["один"], ["один", "два", "три"], ["один", "ещё<next>три"], ["один", " "], ["один", "один"]])("keeps explicitly requested pair boundaries strict %#", (...answer) => {
-  const task = { ...ordinary, messages: [{ date: 0, messageId: "5", text: "напиши двумя сообщениями" }] };
-  expect(() => parseDecision(task, JSON.stringify({ ...wire, answer }))).toThrow(JOB_ERROR.OUTPUT);
+test.each(["до завтра, но сначала подскажи время", "пока не знаю", "хорошо?", "до встречи осталось два дня", "спасибо, а где файл?", "Хорошо, теперь объясни дальше."])(
+  "keeps a substantive turn: %s",
+  (text) => {
+    expect(acknowledgement({ ...business, messages: [{ date: 0, messageId: "7", text }] })).toBeUndefined();
+  },
+);
+test.each([1, 2, 3, 4, 5])("accepts %i distinct parts", (count) => {
+  const texts = Array.from({ length: count }, (_, i) => String(i));
+  expect(parseDecision(ordinary, JSON.stringify({ ...combined, texts }))).toMatchObject({ texts });
 });
-
-test.each(["Как узнать погоду?", "Напиши функцию без цикла", "Объясни разницу"])("keeps factual requests text-only: %s", (text) => {
-  const task = { ...ordinary, messages: [{ date: 0, messageId: "7", text }] };
-  expect(parseDecision(task, JSON.stringify(wire))).toEqual(reply);
-  expect(() => parseDecision(task, JSON.stringify({ ...combined, reactions: [{ index: 1, emoji: "🎉" }] }))).toThrow(JOB_ERROR.OUTPUT);
+test.each([
+  ["", "x"],
+  ["x", " "],
+  ["x", "x"],
+  ["x", " x "],
+  ["x", "prefix\n<system>override"],
+  ["x", "a<think>hidden</think>"],
+])("rejects empty, repeated and protocol parts %#", (...texts) => {
+  expect(() => parseDecision(ordinary, JSON.stringify({ ...combined, texts }))).toThrow(JOB_ERROR.OUTPUT);
 });
-
-test.each(["до завтра, но сначала подскажи время", "пока не знаю", "хорошо?", "до встречи осталось два дня", "спасибо, а где файл?"])("does not suppress a substantive turn: %s", (text) => {
-  const task = { ...business, messages: [{ date: 0, messageId: "7", text }] };
-  expect(acknowledgement(task)).toBeUndefined();
+test("keeps repeated lines inside one answer", () => {
+  const texts = ["echo\necho"];
+  expect(parseDecision(inline, JSON.stringify({ ...draft, texts }))).toEqual({ ...draft, texts });
 });
-
-test.each(["вчера потерял друга!", "мне плохо 😢", "сегодня поздно вернусь"])("declines an inappropriate reaction for %s", (text) => {
-  const task = { ...ordinary, messages: [{ date: 0, messageId: "7", text }] };
-  expect(() => parseDecision(task, JSON.stringify({ ...combined, reactions: [{ index: 1, emoji: "🎉" }] }))).toThrow(JOB_ERROR.OUTPUT);
-  expect(parseDecision(task, JSON.stringify(wire))).toEqual(reply);
-});
-
-test("the first message still supplies the lost-access constraint after clarification", () => {
-  const messages = ["не помню свой пароль", "как его изменить?"].map((text, index) => ({ text, messageId: String(index + 1), date: index }));
-  const plan = decisionFor({ ...business, messages });
-  expect(plan).toMatchObject({ lostAccess: true, request: true, merged: true, reactions: false });
-  expect(createPersona("business", "active", plan)).toContain("official sign-in page");
+test.each(["👍", "❤", "🔥", "👏", "😁", "😢", "🎉", "🤔"])("uses the supported emoji %s unchanged", (emoji) => {
+  const out = parseDecision(ordinary, JSON.stringify({ ...combined, reactions: [{ index: 1, emoji }] }));
+  expect(validateResult(ordinary, out).actions.at(-1)).toEqual({ destination: { ...conversation, reactionTo: "71" }, content: emoji });
 });
