@@ -71,6 +71,7 @@ export const botIdentity = zod.object({ id: positive, is_bot: zod.literal(true),
 
 const UPDATE = {
   MESSAGE: "message",
+  OWNER_EDIT: "edited_message",
   CALLBACK: "callback_query",
   INLINE: "inline_query",
   SELECTION: "chosen_inline_result",
@@ -92,7 +93,7 @@ type NormalizedUpdate = {
   effect?: StoredEvent;
   administer?: AdminHandler<AdminResponse>;
   normalized?: { identity: ConversationIdentity; messageId: string; senderId: string; chatId: string; content: string | undefined };
-  incoming?: { media?: Attachment; date?: number; identity: ConversationIdentity; messageId: string; content: string };
+  incoming?: { replyTarget?: string; media?: Attachment; date?: number; identity: ConversationIdentity; messageId: string; content: string };
 };
 
 function extractMedia(source: zod.infer<typeof message>): Attachment | undefined {
@@ -249,7 +250,7 @@ export function normalizeBatch(raw: unknown, botId: string, ownerId: string, now
       return event(normalizeCallback(parsedEvent.data, botId, ownerId));
     }
 
-    if (type !== UPDATE.MESSAGE && type !== UPDATE.BUSINESS && type !== UPDATE.EDIT) {
+    if (type !== UPDATE.MESSAGE && type !== UPDATE.OWNER_EDIT && type !== UPDATE.BUSINESS && type !== UPDATE.EDIT) {
       return classified(UPDATE_DISPOSITION.UNSUPPORTED);
     }
 
@@ -260,7 +261,7 @@ export function normalizeBatch(raw: unknown, botId: string, ownerId: string, now
     }
 
     const telegramMessage = parsed.data;
-    const mode = type === UPDATE.MESSAGE ? CONVERSATION_MODE.ORDINARY : CONVERSATION_MODE.BUSINESS;
+    const mode = type === UPDATE.MESSAGE || type === UPDATE.OWNER_EDIT ? CONVERSATION_MODE.ORDINARY : CONVERSATION_MODE.BUSINESS;
     const connectionId = mode === CONVERSATION_MODE.BUSINESS ? telegramMessage.business_connection_id : "";
     if (connectionId === undefined) {
       return classified(UPDATE_DISPOSITION.INVALID);
@@ -270,6 +271,8 @@ export function normalizeBatch(raw: unknown, botId: string, ownerId: string, now
     const chatId = String(chat.id);
     const identity: ConversationIdentity = { bot_id: botId, mode, connection_id: connectionId, scope_id: chatId };
     const normalized = { identity, messageId: String(telegramMessage.message_id), senderId: String(from.id), chatId, content: text };
+    const quoted = replySchema.safeParse(telegramMessage.reply_to_message).data;
+    const target = quoted && quoted.chat.id === chat.id && (quoted.business_connection_id ?? "") === connectionId ? { replyTarget: String(quoted.message_id) } : {};
     const file = extractMedia(telegramMessage);
     const media = telegramMessage.video !== undefined || telegramMessage.video_note !== undefined || photo !== undefined || voice !== undefined || audioFile !== undefined || document !== undefined;
     const privateChat = chat.type === PRIVATE_CHAT && telegramMessage.sender_chat === undefined;
@@ -301,6 +304,7 @@ export function normalizeBatch(raw: unknown, botId: string, ownerId: string, now
         ...(file ? { media: file } : {}),
         date: telegramMessage.date * SECOND_MS,
         direction,
+        ...target,
         edited: type === UPDATE.EDIT,
       };
 
@@ -317,6 +321,9 @@ export function normalizeBatch(raw: unknown, botId: string, ownerId: string, now
       return classified(UPDATE_DISPOSITION.DENIED);
     }
 
+    if (type === UPDATE.OWNER_EDIT) {
+      return event({ kind: EVENT.OWNER_EDIT, ownerId, identity, messageId: normalized.messageId });
+    }
     const command = text ? parseCommand(text, username, entities) : undefined;
     if (command) {
       const reply = replySchema.safeParse(telegramMessage.reply_to_message).data;
@@ -347,7 +354,7 @@ export function normalizeBatch(raw: unknown, botId: string, ownerId: string, now
     }
     const accepted = classified(UPDATE_DISPOSITION.ACCEPTED, normalized);
     const date = telegramMessage.date ? { date: telegramMessage.date * SECOND_MS } : {};
-    accepted.incoming = { ...date, identity, messageId: normalized.messageId, content: text };
+    accepted.incoming = { ...target, ...date, identity, messageId: normalized.messageId, content: text };
     return accepted;
   });
 }

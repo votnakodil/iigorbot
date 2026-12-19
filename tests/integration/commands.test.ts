@@ -557,7 +557,7 @@ test("v3 migration preserves existing conversation, settings and cursor", () => 
 
   const upgraded = Storage.open(oldPath);
   try {
-    expect(upgraded.diagnostics().schemaVersion).toBe(7);
+    expect(upgraded.diagnostics().schemaVersion).toBe(8);
     expect(upgraded.getConversation(ordinary)?.id).toBe("existing");
     expect(upgraded.getSettings("existing")?.allow_auto).toBe(true);
     expect(upgraded.getCursor("42")?.last_committed_offset).toBe("13");

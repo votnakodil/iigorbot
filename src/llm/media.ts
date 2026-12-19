@@ -97,7 +97,7 @@ export function planMedia(value: unknown, limits: MediaLimits) {
   const times = Array.from({ length: count }, (_, i) => (image ? 0 : (duration * (i + 0.5)) / count));
   return { audio, times, duration, kind: image ? ("image" as const) : video ? ("video" as const) : ("audio" as const) };
 }
-export async function decode(data: Buffer, stt: AppConfig["stt"], limits: MediaLimits, signal: AbortSignal): Promise<Prepared> {
+export async function decode(data: Buffer, stt: AppConfig["stt"], limits: MediaLimits, signal: AbortSignal, framesOnly = false): Promise<Prepared> {
   const path = join(tmpdir(), `iigorbot-${randomUUID()}`);
   const handle = await open(path, "wx+", 0o600);
   try {
@@ -116,7 +116,7 @@ export async function decode(data: Buffer, stt: AppConfig["stt"], limits: MediaL
       );
       frames.push(`data:image/jpeg;base64,${jpg.toString("base64")}`);
     }
-    if (!audio) {
+    if (!audio || framesOnly) {
       return { frames, kind };
     }
     const wav = await execute(handle.fd, false, ["-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", "pipe:1"], signal, Math.ceil(duration + 1) * 32000);
@@ -128,14 +128,14 @@ export async function decode(data: Buffer, stt: AppConfig["stt"], limits: MediaL
 export function mediaReader(config: AppConfig, limits: MediaLimits, signal: AbortSignal) {
   const cache = new Map<string, Prepared>();
   let remaining = limits.bytes;
-  return async (media: Attachment) => {
+  return async (media: Attachment, framesOnly = false) => {
     const cached = cache.get(media.file_id);
     if (cached) {
       return cached;
     }
     const data = await download(config.telegram.botToken, media, remaining, signal);
     remaining -= data.length;
-    const value = await decode(data, config.stt, limits, signal);
+    const value = await decode(data, config.stt, limits, signal, framesOnly);
     if (
       (media.kind === "photo" && value.kind !== "image") ||
       (["voice", "audio"].includes(media.kind) && value.kind !== "audio") ||

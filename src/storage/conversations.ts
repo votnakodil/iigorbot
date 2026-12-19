@@ -77,7 +77,7 @@ const REMEMBER_MESSAGES = `
 // Keep in-flight reservations until their callbacks settle. Erased content stays empty.
 const SCRUB_JOBS = `
   UPDATE jobs
-  SET payload = '{}', lease_until = NULL
+  SET payload = '{}', lease_until = NULL, speech = NULL, memory_route = NULL
   WHERE conversation_id = ?
 `;
 

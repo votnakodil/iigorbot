@@ -27,7 +27,7 @@ type BatchItem<Action> = {
   messages?: readonly MessageInput[];
   effect?: StoredEvent;
   administer?: AdminHandler<Action>;
-  incoming?: { media?: Attachment; date?: number; identity: ConversationIdentity; messageId: string; content: string };
+  incoming?: { replyTarget?: string; media?: Attachment; date?: number; identity: ConversationIdentity; messageId: string; content: string };
 };
 
 type CommitOptions<Action> = { epoch: number; recover: boolean; actions?: (StoredAction | Action)[]; policy?: AdminPolicy };
@@ -295,7 +295,7 @@ export class Storage {
             throw new Error("Invalid ordinary incoming update");
           }
           const conversation = this.createConversation(incoming.identity, now);
-          this.#jobs.queueIncoming(conversation, incoming.messageId, incoming.content, update, incoming.date ?? update.received_at, now, undefined, incoming.media);
+          this.#jobs.queueIncoming(conversation, incoming.messageId, incoming.content, update, incoming.date ?? update.received_at, now, undefined, incoming.media, incoming.replyTarget);
         }
 
         for (const message of messages) {

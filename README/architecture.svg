@@ -117,8 +117,8 @@
   <rect x="12" y="162" width="212" height="48" rx="11"
         fill="#F0EBFF" stroke="#D1C2F7"/>
 
-  <text x="118" y="182" class="title purple">llama.cpp</text>
-  <text x="118" y="198" class="subtitle purple">Qwen3.5-2B · Text &amp; Vision</text>
+  <text x="118" y="182" class="title purple">AI Router</text>
+  <text x="118" y="198" class="subtitle purple">DeepSeek · Qwen3.5-4B</text>
 
   <!-- Speech recognition -->
 

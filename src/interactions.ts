@@ -12,6 +12,7 @@ export type AudioInput = zod.infer<typeof audioSchema>;
 export type BusinessConnection = { connectionId: string; ownerId: string; enabled: boolean; rights: Record<string, boolean> };
 
 export type StoredEvent =
+  | { kind: typeof EVENT.OWNER_EDIT; identity: ConversationIdentity; ownerId: string; messageId: string }
   | { kind: typeof EVENT.CONNECTION; connection: BusinessConnection; ownerId: string }
   | {
       kind: typeof EVENT.BUSINESS;
@@ -23,6 +24,7 @@ export type StoredEvent =
       date: number;
       direction: MessageDirection;
       media?: Attachment;
+      replyTarget?: string;
       edited: boolean;
       displayName?: string;
     }

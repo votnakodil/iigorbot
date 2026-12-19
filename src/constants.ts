@@ -31,6 +31,7 @@ export const COMMAND_STATUS = { PENDING: "pending", CLAIMED: "claimed", CANCELLE
 export const UPDATE_DISPOSITION = { ACCEPTED: "accepted", DENIED: "denied", INVALID: "invalid", UNSUPPORTED: "unsupported", COMMAND: "command" } as const;
 
 export const EVENT = {
+  OWNER_EDIT: "owner_edit",
   CONNECTION: "connection",
   BUSINESS: "business",
   DELETE: "delete",

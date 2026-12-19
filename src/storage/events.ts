@@ -68,6 +68,18 @@ export function eventStore(database: Database, conversations: Conversations, job
   function applyEvent(event: StoredEvent, update: UpdateInput, now: number, actions: Pick<StoredAction[], "push">) {
     const botId = update.bot_id;
 
+    if (event.kind === EVENT.OWNER_EDIT) {
+      const c = conversations.getConversation(event.identity);
+      if (
+        c?.bot_id === botId &&
+        c.mode === "ordinary" &&
+        c.scope_id === event.ownerId &&
+        get(database, "SELECT 1 FROM messages WHERE conversation_id=? AND source_message_id=? AND role='user'", c.id, event.messageId)
+      ) {
+        conversations.invalidateConversation(c.id, now);
+      }
+      return;
+    }
     if (event.kind === EVENT.CONNECTION) {
       if (event.connection.ownerId !== event.ownerId) {
         return;
@@ -147,7 +159,7 @@ export function eventStore(database: Database, conversations: Conversations, job
         jobs.sealGroup(chat);
         return;
       }
-      jobs.queueIncoming(chat, event.messageId, event.content ?? "", update, event.date, now, undefined, event.media);
+      jobs.queueIncoming(chat, event.messageId, event.content ?? "", update, event.date, now, undefined, event.media, event.replyTarget);
       return;
     }
 

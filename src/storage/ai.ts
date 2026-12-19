@@ -1,7 +1,8 @@
 import type { Database } from "node:sqlite";
 import { z } from "zod";
 import type { Task } from "../conversation/processor.ts";
-import { get, run } from "./database.ts";
+import { attachment } from "../interactions.ts";
+import { all, get, run } from "./database.ts";
 import { atomic } from "./migrations.ts";
 
 export const modes = ["ordinary", "business", "inline"] as const;
@@ -37,7 +38,19 @@ export function aiStore(db: Database) {
     return settings.parse(row ? JSON.parse(String(row.value)) : {});
   }
   function save(bot: string, value: Settings) {
-    run(db, "INSERT INTO ai_settings VALUES(?,?) ON CONFLICT(bot) DO UPDATE SET value=excluded.value", bot, JSON.stringify(settings.parse(value)));
+    const valid = settings.parse(value);
+    if (db.isTransaction) {
+      return persist(bot, valid);
+    }
+    return atomic(db, () => persist(bot, valid));
+  }
+  function persist(bot: string, value: Settings) {
+    for (const mode of modes) {
+      if (value[mode] === "LOCAL") {
+        run(db, `UPDATE jobs SET local_only=1 WHERE status IN ('queued','running') AND conversation_id IN (SELECT id FROM conversations WHERE bot_id=? AND mode=?)`, bot, mode);
+      }
+    }
+    run(db, "INSERT INTO ai_settings VALUES(?,?) ON CONFLICT(bot) DO UPDATE SET value=excluded.value", bot, JSON.stringify(value));
   }
   function stats(now: number, mode?: string) {
     const iso = new Date(now).toISOString();
@@ -113,6 +126,97 @@ SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM jobs WHERE id=?) AND NOT EXISTS(SE
     models: [model],
     defaults: {} as Record<string, string>,
   };
-  return { read, save, stats, reserve, settle, fallback, notify, status };
+  function remember(task: Task, route: "local" | "cloud" | "fallback", speech: (string | null)[]) {
+    if (task.conversation.mode === "inline") {
+      return;
+    }
+    run(
+      db,
+      `UPDATE jobs SET memory_route=?,speech=? WHERE id=? AND conversation_id=? AND generation=? AND attempt=? AND status='running'
+ AND EXISTS(SELECT 1 FROM conversations c WHERE c.id=jobs.conversation_id AND c.generation=jobs.generation)`,
+      route,
+      speech.some(Boolean) ? JSON.stringify(speech) : null,
+      task.id,
+      task.conversation.id,
+      task.conversation.generation,
+      task.attempt,
+    );
+  }
+  function history(task: Task, cloud: boolean) {
+    const c = task.conversation;
+    if (c.mode === "inline") {
+      return [];
+    }
+    const rows = all(
+      db,
+      `WITH latest AS MATERIALIZED (
+ SELECT j.id,j.conversation_id,j.speech,j.created_at,j.rowid AS seq FROM jobs j
+ WHERE j.conversation_id=? AND j.generation=? AND j.id<>? AND j.leader_id IS NULL AND j.status='sent' AND j.outcome='reply' AND j.memory_route IS NOT NULL
+ AND (?=0 OR j.memory_route='cloud')
+ AND EXISTS(SELECT 1 FROM conversations c WHERE c.id=j.conversation_id AND c.generation=j.generation AND c.bot_id=? AND c.mode=? AND c.connection_id=? AND c.scope_id=?)
+ AND EXISTS(SELECT 1 FROM outbox o WHERE o.job_id=j.id AND o.state='sent' AND json_extract(o.destination,'$.reactionTo') IS NULL)
+ ORDER BY j.created_at DESC,j.rowid DESC LIMIT 10)
+ SELECT l.id,l.speech,m.role,m.content,m.media FROM latest l CROSS JOIN messages m INDEXED BY messages_turns ON m.conversation_id=l.conversation_id AND m.turn_id=l.id
+ WHERE m.role IN ('user','assistant') ORDER BY l.created_at,l.seq,m.id`,
+      c.id,
+      c.generation,
+      task.id,
+      Number(cloud),
+      c.bot_id,
+      c.mode,
+      c.connection_id,
+      c.scope_id,
+    );
+    const turns = new Map<string, { inputs: string[]; answers: string[] }>();
+    for (const row of rows) {
+      const key = String(row.id);
+      const turn = turns.get(key) ?? { inputs: [], answers: [] };
+      turns.set(key, turn);
+      const text = String(row.content);
+      if (row.role === "assistant") {
+        turn.answers.push(text);
+      } else {
+        const speech = row.speech ? JSON.parse(String(row.speech))[turn.inputs.length] : undefined;
+        turn.inputs.push(row.media ? JSON.stringify({ caption: text, kind: JSON.parse(String(row.media)).kind, speech, originalAttached: false }) : text);
+      }
+    }
+    return [...turns.values()].filter(
+      (t) =>
+        t.inputs.length &&
+        t.answers.length &&
+        ![...t.inputs, ...t.answers].some(
+          (s) => s.includes("<|") || s.includes("api.telegram.org/") || s.includes("sk-or-") || s.includes("/etc/iigorbot/") || s.includes("/opt/iigorbot/") || /\d{6,}:[A-Za-z0-9_-]{28,}/.test(s),
+        ),
+    );
+  }
+  function localOnly(task: Task) {
+    return Boolean(get(db, "SELECT 1 FROM jobs WHERE id=? AND conversation_id=? AND local_only=1", task.id, task.conversation.id));
+  }
+  function referencedMedia(task: Task, cloud: boolean, limit: number) {
+    const c = task.conversation;
+    if (c.mode === "inline") {
+      return;
+    }
+    const row = get(
+      db,
+      `WITH allowed AS MATERIALIZED (
+ SELECT id FROM jobs WHERE conversation_id=? AND generation=? AND leader_id IS NULL AND status='sent' AND outcome='reply' AND memory_route IS NOT NULL AND (?=0 OR memory_route='cloud')
+ ORDER BY created_at DESC,rowid DESC LIMIT ?)
+ SELECT original.media FROM messages current JOIN messages original
+ ON original.conversation_id=current.conversation_id AND original.source_message_id=current.reply_target
+ JOIN allowed ON allowed.id=original.turn_id
+ WHERE current.conversation_id=? AND current.turn_id=? AND current.role='user' AND original.role='user'
+ AND json_extract(original.media,'$.kind') IN ('photo','video','video_note','document')
+ ORDER BY current.id DESC LIMIT 1`,
+      c.id,
+      c.generation,
+      Number(cloud),
+      limit,
+      c.id,
+      task.id,
+    );
+    return row?.media ? attachment.parse(JSON.parse(String(row.media))) : undefined;
+  }
+  return { localOnly, referencedMedia, history, remember, read, save, stats, reserve, settle, fallback, notify, status };
 }
 export type AIStore = ReturnType<typeof aiStore>;

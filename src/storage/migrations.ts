@@ -226,6 +226,18 @@ CREATE TABLE ai_usage (id INTEGER PRIMARY KEY, bot TEXT NOT NULL, started INTEGE
 CREATE INDEX ai_period ON ai_usage(started,bot);
 `,
   },
+  {
+    version: 8,
+    sql: `
+ALTER TABLE messages ADD COLUMN reply_target TEXT;
+ALTER TABLE jobs ADD COLUMN local_only INTEGER NOT NULL DEFAULT 0 CHECK(local_only IN (0,1));
+UPDATE jobs SET local_only=1 WHERE status IN ('queued','running');
+ALTER TABLE jobs ADD COLUMN memory_route TEXT CHECK(memory_route IN ('cloud','local','fallback'));
+ALTER TABLE jobs ADD COLUMN speech TEXT CHECK(speech IS NULL OR json_valid(speech));
+CREATE INDEX memory_recent ON jobs(conversation_id,generation,created_at)
+ WHERE leader_id IS NULL AND status='sent' AND outcome='reply' AND memory_route IS NOT NULL;
+`,
+  },
 ] satisfies readonly Migration[];
 
 export type Migration = { version: number; sql: string };

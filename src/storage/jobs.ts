@@ -210,6 +210,7 @@ export function jobStore(database: Database, conversations: Conversations, merge
     now: number,
     inline?: { messageId: string; resultId: string },
     media?: import("../interactions.ts").Attachment,
+    replyTarget?: string,
   ) {
     const key = JSON.stringify([conversation.id, messageId]);
     const duplicate = get(database, FIND_DUPLICATE, key, conversation.id, messageId, conversation.id, messageId);
@@ -247,6 +248,16 @@ export function jobStore(database: Database, conversations: Conversations, merge
       updated_at: now,
     };
     insertJob(job, group.leader);
+    if (replyTarget) {
+      run(database, "UPDATE messages SET reply_target=? WHERE id=?", replyTarget, message.id);
+    }
+    run(
+      database,
+      `UPDATE jobs SET local_only=1 WHERE id=? AND EXISTS(SELECT 1 FROM ai_settings WHERE bot=? AND json_extract(value,?)='LOCAL')`,
+      group.leader ?? key,
+      conversation.bot_id,
+      `$.${conversation.mode}`,
+    );
   }
 
   return { addJob, insertJob, getJob, addOutbox, insertOutbox, writePart, getOutbox, saveJobWithOutbox, queueIncoming, sealGroup };

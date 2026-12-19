@@ -15,7 +15,7 @@
 [![Vitest](https://img.shields.io/badge/Vitest-659A41?style=flat&logo=vitest&logoColor=white)](https://vitest.dev/)
 [![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=flat&logo=docker&logoColor=white)](https://docs.docker.com/compose/)
 
-A personal AI assistant for Telegram. Local intelligence, persistent memory and natural conversations.
+A personal Telegram assistant with cloud and local inference.
 
 ## Features
 
@@ -24,9 +24,9 @@ A personal AI assistant for Telegram. Local intelligence, persistent memory and 
 - ❤️ **Smart reactions** — contextual emoji reactions with adjustable frequency.
 - 👁️ **Multimodal AI** — image understanding and voice transcription.
 - 🌐 **External tools** — web search, Wikipedia and DeepL translation.
-- 🧠 **Memory** — up to 10 recent interactions per conversation.
+- 🧠 **Memory** — up to ten completed exchanges in Ordinary and Business chats. Inline requests are independent.
 - 🎛️ **Personal control** — interactive settings, manual takeover and memory management.
-- 🔒 **Privacy** — local inference and independent tool permissions.
+- 🔒 **Privacy** — choose LOCAL to keep generation on your server.
 
 ## Architecture
 
@@ -38,7 +38,7 @@ A modular TypeScript monolith with dedicated local AI and speech recognition ser
 | --- | --- |
 | `telegram` | Updates, authorization, commands and message delivery |
 | `conversation` | Conversation state, context, message grouping and scheduling |
-| `llm` | Local inference, structured decisions and tool calls |
+| `llm` | Provider routing, context, media and structured decisions |
 | `storage` | SQLite, memory, settings, jobs, outbox and migrations |
 | `media` | Image processing and speech recognition |
 | `tools` | Tavily, Wikipedia and DeepL integration |
@@ -75,7 +75,7 @@ The default reaction probability is 70% of suitable messages in supported modes.
 | Runtime | Node.js LTS |
 | Telegram | grammY · Long Polling |
 | Storage | SQLite · WAL |
-| AI inference | llama.cpp · Qwen3.5-4B |
+| AI inference | OpenRouter · DeepSeek / llama.cpp · Qwen3.5-4B |
 | Speech recognition | Speaches |
 | External tools | Tavily · Wikipedia · DeepL |
 | Validation | Zod |
@@ -89,11 +89,11 @@ The default reaction probability is 70% of suitable messages in supported modes.
 
 | Parameter | Configuration |
 | --- | --- |
-| Model | Qwen3.5-4B |
+| Local fallback | Qwen3.5-4B |
 | Quantization | Q4_K_M |
 | Format | GGUF |
-| Modalities | Text |
-| Vision projector | Not configured |
+| Modalities | Text, images and video frames |
+| Vision projector | Q8 |
 | Inference | llama.cpp · CPU |
 | Context window | 4096 tokens |
 | CPU threads | 2 |
@@ -102,7 +102,11 @@ The default reaction probability is 70% of suitable messages in supported modes.
 | RAM limit | 4 GiB |
 | API | OpenAI-compatible |
 
-Local inference is the default. External tools have independent access permissions.
+AUTO uses DeepSeek V4.1 Flash via OpenRouter (DekaLLM) and rebuilds the context for local Qwen on eligible failures. CLOUD and LOCAL select one route. Speaches transcribes voice, audio and video locally. Cloud requests can include transcripts and sampled frames.
+
+SQLite stores the delivery history. Only complete confirmed text replies count. Each Business connection and chat has separate history. Local and fallback turns stay out of cloud prompts. Reply directly to a recent photo or video to request its frames again. The local template and tokenizer reserve 256 output tokens. Image costs and cloud input are conservative estimates.
+
+A manual takeover or a recognized edit starts a new context. A normal farewell preserves memory. `/clear` removes conversation content and invalidates pending work. Delivery metadata, usage records and existing backups may survive. This is not secure disk erasure.
 
 ## Project Structure
 
@@ -160,7 +164,7 @@ iigorbot/
 ### 03 · AI & Tools
 
 - [x] Qwen3.5-4B integration through llama.cpp
-- [x] Persona, communication style and structured decisions
+- [x] Persona, communication style and structured decisions · OpenRouter + fallback (03.2.1)
 - [ ] Conversation context and memory isolation
 - [ ] Local image understanding and voice transcription through Speaches
 - [ ] Tavily, Wikipedia and DeepL integration

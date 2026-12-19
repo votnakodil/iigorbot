@@ -6,7 +6,7 @@ import { ProcessorFailure } from "../conversation/processor.ts";
 import { MAX_TEXT_LENGTH } from "../telegram/constants.ts";
 
 export type Part = { type: "text"; text: string } | { type: "image_url"; image_url: { url: string } };
-export type Message = { role: "system" | "user"; content: string | Part[] };
+export type Message = { role: "system" | "user" | "assistant"; content: string | Part[] };
 export function textOf(item: Message) {
   return typeof item.content === "string" ? item.content : item.content.map((p) => (p.type === "text" ? p.text : "")).join("");
 }
@@ -81,7 +81,21 @@ export async function readBytes(response: Response, max = 64 * 1024) {
   return Buffer.concat(chunks);
 }
 
-export async function completeText(config: AppConfig["ai"], messages: Message[], signal: AbortSignal, responseFormat?: object) {
+export async function countLocal(apiUrl: string, messages: Message[], signal: AbortSignal) {
+  const url = endpoint(apiUrl);
+  const abort = AbortSignal.any([signal, AbortSignal.timeout(4000)]);
+  async function post(path: string, body: object) {
+    const response = await send(new URL(path, url), body, abort);
+    if (!response.ok) {
+      throw new ProcessorFailure(JOB_ERROR.INVALID);
+    }
+    return JSON.parse((await readBytes(response, 4 * 1024 * 1024)).toString());
+  }
+  const { prompt } = zod.object({ prompt: zod.string().min(1) }).parse(await post("/apply-template", { messages: messages.map((m) => ({ role: m.role, content: textOf(m) })) }));
+  return zod.object({ tokens: zod.array(zod.int()).min(1) }).parse(await post("/tokenize", { content: prompt, add_special: true, parse_special: true })).tokens.length;
+}
+
+export async function completeText(config: AppConfig["ai"], messages: Message[], signal: AbortSignal, responseFormat?: object, counted = false) {
   const { apiUrl, modelId, contextTokens, timeoutMs } = config;
   const url = endpoint(apiUrl);
   // UTF-8 bytes conservatively bound text tokens. Reserve space for the two-turn template.
@@ -89,7 +103,7 @@ export async function completeText(config: AppConfig["ai"], messages: Message[],
     (size, item) => size + Buffer.byteLength(textOf(item)) + (typeof item.content === "string" ? 0 : item.content.filter((p) => p.type === "image_url").length * 384),
     0,
   );
-  if (inputBytes + TEMPLATE_RESERVE + MAX_TOKENS > contextTokens || messages.some((item) => !textOf(item).trim() || textOf(item).includes("<|"))) {
+  if ((!counted && inputBytes + TEMPLATE_RESERVE + MAX_TOKENS > contextTokens) || messages.some((item) => !textOf(item).trim() || textOf(item).includes("<|"))) {
     throw new ProcessorFailure(JOB_ERROR.INVALID);
   }
 

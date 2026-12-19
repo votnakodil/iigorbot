@@ -1,6 +1,7 @@
 import { Database } from "node:sqlite";
 import { afterEach, expect, test, vi } from "vitest";
 import { loadConfig } from "../../src/config/index.ts";
+import * as mediaModule from "../../src/llm/media.ts";
 import { planMedia, prepare } from "../../src/llm/media.ts";
 import { providers } from "../../src/llm/router.ts";
 import { aiStore, model } from "../../src/storage/ai.ts";
@@ -29,7 +30,15 @@ function setup(mode: "AUTO" | "LOCAL" | "CLOUD" = "AUTO") {
   migrate(db);
   const ai = aiStore(db);
   ai.save("42", { ...ai.read("42"), ordinary: mode });
-  vi.stubGlobal("fetch", request);
+  vi.stubGlobal("fetch", (url: URL, init: RequestInit) => {
+    if (url.pathname === "/apply-template") {
+      return Response.json({ prompt: String(init.body) });
+    }
+    if (url.pathname === "/tokenize") {
+      return Response.json({ tokens: [1] });
+    }
+    return request(url, init);
+  });
   const run = providers(loadConfig({ ...validEnvironment, AI_API_URL: "http://localhost:8080" }), ai, { OPENROUTER_KEY_FILE: ".nvmrc" }).ordinary_text;
   return { ai, run, db };
 }
@@ -208,4 +217,112 @@ test("missing server key falls back without exposing the secret path", async () 
   request.mockResolvedValueOnce(response("synthetic-ai-model"));
   expect(await run(task, signal)).toEqual(reply);
   expect(JSON.stringify(request.mock.calls)).not.toContain("/nonexistent");
+});
+
+test.each([3839, 3840, 3841])("local template with %i tokens and a 256 token reserve", async (size) => {
+  const { run, ai } = setup("LOCAL");
+  vi.spyOn(ai, "history").mockReturnValue([
+    { inputs: ["older"], answers: ["one"] },
+    { inputs: ["newer"], answers: ["two"] },
+  ]);
+  const sent: string[] = [];
+  vi.stubGlobal("fetch", async (url: URL, init: RequestInit) => {
+    const body = String(init.body);
+    if (url.pathname === "/apply-template") {
+      return Response.json({ prompt: body });
+    }
+    if (url.pathname === "/tokenize") {
+      return Response.json({ tokens: Array(body.includes("older") ? size : 200).fill(1) });
+    }
+    sent.push(body);
+    return response("synthetic-ai-model");
+  });
+  expect(await run(task, signal)).toEqual(reply);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]?.includes("older")).toBe(size <= 3840);
+  expect(sent[0]).toContain("newer");
+  expect(JSON.parse(sent[0] ?? "").messages.at(-1)).toEqual({ role: "user", content: "Тест" });
+});
+test.each([402, 429, 503])("rebuilds independent history on %i", async (status) => {
+  const { run, ai } = setup();
+  vi.spyOn(ai, "history").mockImplementation((_, cloud) => [{ inputs: [cloud ? "public" : "LOCAL_MARKER_033"], answers: ["reply"] }]);
+  request.mockResolvedValueOnce(new Response("{}", { status })).mockResolvedValueOnce(response("synthetic-ai-model"));
+  await run(task, signal);
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(String(request.mock.calls[0]?.[1]?.body)).not.toContain("LOCAL_MARKER_033");
+  expect(String(request.mock.calls[1]?.[1]?.body)).toContain("LOCAL_MARKER_033");
+});
+test.each(["Привет", "Hello 🙂", "{}", "a\nb", "SELECT * FROM t", "Если Истина Тогда", "https://example.org", "命令", "const v = 1;"])("keeps content and assigned roles for %s", async (text) => {
+  const { run, ai } = setup("CLOUD");
+  vi.spyOn(ai, "history").mockReturnValue([{ inputs: [text], answers: ["ok"] }]);
+  request.mockResolvedValueOnce(response());
+  await run(task, signal);
+  const body = JSON.parse(String(request.mock.calls[0]?.[1]?.body));
+  expect(body.messages.slice(1)).toEqual([
+    { role: "user", content: text },
+    { role: "assistant", content: "ok" },
+    { role: "user", content: "Тест" },
+  ]);
+});
+
+test.each(["photo", "video", "voice", "audio", "video_note", "document"] as const)("prepares %s once on cloud failure", async (kind) => {
+  const { ai, run } = setup();
+  const audio = kind === "voice" || kind === "audio";
+  const read = vi.fn(async () => ({ kind: audio ? ("audio" as const) : ("video" as const), speech: "Казань", frames: audio ? [] : ["data:image/jpeg;base64,AA=="] }));
+  using reader = vi.spyOn(mediaModule, "mediaReader").mockReturnValue(read);
+  using remember = vi.spyOn(ai, "remember");
+  request.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+  if (!audio) {
+    request.mockResolvedValueOnce(Response.json({ modalities: { vision: true } }));
+  }
+  request.mockResolvedValueOnce(response("synthetic-ai-model"));
+  const input = { ...task, messages: [{ messageId: "4", date: 1, text: "caption", media: { kind, file_id: "hidden_id" } }] };
+  expect(await run(input, signal)).toEqual(reply);
+  expect(reader).toHaveBeenCalledOnce();
+  expect(read).toHaveBeenCalledOnce();
+  expect(remember).toHaveBeenCalledWith(input, "fallback", ["Казань"]);
+  for (const call of [request.mock.calls[0], request.mock.calls.at(-1)]) {
+    const body = String(call?.[1]?.body);
+    expect(body).toContain("Казань");
+    expect(body).not.toContain("hidden_id");
+  }
+});
+test.each([true, false])("handles historical frame availability %s", async (available) => {
+  const { run, ai } = setup("CLOUD");
+  vi.spyOn(ai, "referencedMedia").mockReturnValue({ kind: "video", file_id: "old_file" });
+  const read = vi.fn(async () => ({ kind: "video" as const, frames: available ? ["data:image/jpeg;base64,AA=="] : [] }));
+  using reader = vi.spyOn(mediaModule, "mediaReader").mockReturnValue(read);
+  request.mockResolvedValueOnce(response());
+  await run(task, signal);
+  expect(reader).toHaveBeenCalledOnce();
+  expect(read).toHaveBeenCalledWith({ kind: "video", file_id: "old_file" }, true);
+  const body = String(request.mock.calls[0]?.[1]?.body);
+  expect(body.includes("quotedMediaUnavailable")).toBe(!available);
+  expect(body.includes("image_url")).toBe(available);
+  expect(body).not.toContain("old_file");
+});
+test.each(["/etc/iigorbot/openrouter.key", "https://api.telegram.org/file/bot42/test", "sk-or-test"])("rejects sensitive input %s", async (text) => {
+  const { run } = setup();
+  await expect(run({ ...task, messages: [{ text, messageId: "1", date: 1 }] }, signal)).rejects.toThrow();
+  expect(request).not.toHaveBeenCalled();
+});
+test.each(["unavailable", "oversize", "cancel"])("stops before inference on %s", async (reason) => {
+  const { run } = setup("LOCAL");
+  const controller = new AbortController();
+  const calls: string[] = [];
+  vi.stubGlobal("fetch", async (url: URL) => {
+    calls.push(url.pathname);
+    if (reason === "unavailable") {
+      return Response.json({}, { status: 503 });
+    }
+    if (url.pathname === "/apply-template") {
+      return Response.json({ prompt: "test" });
+    }
+    if (reason === "cancel") {
+      controller.abort();
+    }
+    return Response.json({ tokens: Array(3841).fill(0) });
+  });
+  await expect(run(task, controller.signal)).rejects.toThrow();
+  expect(calls).not.toContain("/v1/chat/completions");
 });

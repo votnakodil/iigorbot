@@ -541,7 +541,7 @@ test("upgrades populated version 4 with existing delivery, preferences and react
     database.exec(seed);
   }
   storage = Storage.open(legacy);
-  expect(storage.diagnostics().schemaVersion).toBe(7);
+  expect(storage.diagnostics().schemaVersion).toBe(8);
   expect(storage.history("c")[0]?.content).toBe("old");
   expect(storage.getJob("j")?.status).toBe("sent");
   expect(storage.getOutbox("j")[0]?.content).toBe("answer");
@@ -2002,7 +2002,11 @@ test("recovery sends a stored AI reply without regenerating", async () => {
 });
 
 test("application routes merged updates through the default AI processor and mocked transport", async () => {
-  using request = vi.spyOn(globalThis, "fetch").mockResolvedValue(completionResponse());
+  using request = vi
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json({ prompt: "test" }))
+    .mockResolvedValueOnce(Response.json({ tokens: [1] }))
+    .mockResolvedValueOnce(completionResponse());
   const controller = new AbortController();
   const pending = Promise.withResolvers<unknown[]>();
   const getUpdates = vi
@@ -2017,7 +2021,7 @@ test("application routes merged updates through the default AI processor and moc
   controller.abort();
   pending.resolve([]);
   expect(await running).toBe(0);
-  expect(request).toHaveBeenCalledOnce();
+  expect(request).toHaveBeenCalledTimes(3);
   expect(sendMessage).toHaveBeenCalledOnce();
   expect(storage.getOutbox(key(1))).toMatchObject([{ state: "sent", content: "готово" }]);
 });
@@ -2175,4 +2179,152 @@ test("a request to stop can pause Business without sending a last reply", async 
   await vi.advanceTimersByTimeAsync(3000);
   expect(request).toHaveBeenCalledOnce();
   expect(sendMessage).not.toHaveBeenCalled();
+});
+
+test.each([0, 1, 9, 10, 11, 100])("restores the last complete turns after %i jobs", (count) => {
+  for (let id = 1; id <= count; id++) {
+    const start = id * 3000;
+    incoming(id, start);
+    const task = reserve(start + 1000);
+    storage.ai.remember(task, id % 3 === 0 ? "local" : id % 3 === 1 ? "cloud" : "fallback", []);
+    const queue = prepare(task, ["a", "b"], start + 1000);
+    for (let i = 0; i < 2; i++) {
+      const at = base + start + 1000 + i * 500;
+      queue.delivered(take(at, queue), { state: "confirmed", messageId: String(1000 + id * 2 + i), text: `${String(id)}-${i}` }, at);
+    }
+  }
+  restart();
+  incoming(500, (count + 1) * 3000);
+  const task = reserve((count + 1) * 3000 + 1000);
+  const ids = Array.from({ length: count }, (_, i) => i + 1);
+  for (const cloud of [false, true]) {
+    const expected = ids
+      .filter((i) => !cloud || i % 3 === 1)
+      .slice(-10)
+      .map((i) => ({ inputs: [String(i)], answers: [`${i}-0`, `${i}-1`] }));
+    expect(storage.ai.history(task, cloud)).toEqual(expected);
+  }
+  expect(storage.ai.history({ ...task, conversation: { ...task.conversation, connection_id: "other" } }, false)).toEqual([]);
+  storage.clearHistory(chat());
+  restart();
+  expect(storage.ai.history(task, false)).toEqual([]);
+});
+
+test("only one turn for a group and no partial text on restart", () => {
+  incoming(1);
+  incoming(2, 100);
+  const task = reserve(1100);
+  storage.ai.remember(task, "cloud", []);
+  const queue = prepare(task, ["a", "b"], 1100);
+  queue.delivered(take(base + 1100, queue), CONFIRMED, base + 1100);
+  restart();
+  const next = { ...task, id: "next" };
+  expect(storage.ai.history(next, true)).toEqual([]);
+  storage.queue(options).delivered(take(base + 3000), { ...CONFIRMED, messageId: "92", text: "b" }, base + 3000);
+  expect(storage.ai.history(next, true)).toEqual([{ inputs: ["1", "2"], answers: ["delivered", "b"] }]);
+});
+
+test("owner edit fences confirmed memory without replaying a command", () => {
+  incoming(1);
+  const task = reserve();
+  storage.ai.remember(task, "cloud", ["secret"]);
+  const q = prepare(task, ["answer"]);
+  q.delivered(take(), CONFIRMED, DELIVERY_TIME);
+  const next = { ...task, id: "next" };
+  expect(storage.ai.history(next, true)).toHaveLength(1);
+  const edited = message(1, "/clear");
+  commit([{ update_id: edited.update_id, edited_message: edited.message }]);
+  expect(storage.ai.history(next, true)).toEqual([]);
+  using db = new Database(path);
+  expect(db.prepare("SELECT speech FROM jobs").get()?.speech).toBe('["secret"]');
+  storage.clearHistory(chat());
+  expect(db.prepare("SELECT speech FROM jobs").get()?.speech).toBeNull();
+});
+
+test("migrates version seven with populated storage twice", () => {
+  storage.close();
+  const file = join(directory, "seven.sqlite");
+  using db = new Database(file);
+  migrate(db, migrations.slice(0, 7));
+  db.exec("INSERT INTO conversations(id,bot_id,mode,scope_id,updated_at) VALUES('c','42','ordinary','100',0)");
+  migrate(db);
+  migrate(db);
+  expect(db.prepare("SELECT id FROM conversations").get()?.id).toBe("c");
+  expect(db.prepare("pragma integrity_check").get()?.integrity_check).toBe("ok");
+  expect(db.prepare("pragma foreign_key_check").all()).toEqual([]);
+  storage = Storage.open(path);
+});
+
+test("a queued local message stays local after switching to cloud", () => {
+  storage.ai.save("42", { ...storage.ai.read("42"), ordinary: "LOCAL" });
+  incoming(1);
+  storage.ai.save("42", { ...storage.ai.read("42"), ordinary: "CLOUD" });
+  restart();
+  expect(storage.ai.localOnly(reserve())).toBe(true);
+});
+test.each(["cloud", "local", "fallback"] as const)("explicit reply retrieves only authorized %s media", (route) => {
+  const photo = { ...message(1).message, text: undefined, caption: "test", photo: [{ file_id: "photo1", width: 100, height: 100 }] };
+  commit([{ update_id: sequence, message: photo }]);
+  const task = reserve();
+  storage.ai.remember(task, route, []);
+  const q = prepare(task, ["ok"]);
+  q.delivered(take(), CONFIRMED, DELIVERY_TIME);
+  vi.setSystemTime(base + 3000);
+  const second = message(2, "what color?");
+  commit([{ ...second, message: { ...second.message, reply_to_message: photo } }]);
+  const next = reserve(4000);
+  expect(storage.ai.referencedMedia(next, false, 10)?.file_id).toBe("photo1");
+  expect(!!storage.ai.referencedMedia(next, true, 10)).toBe(route === "cloud");
+  expect(JSON.stringify(storage.ai.history(next, false))).not.toContain("photo1");
+});
+
+test("stale attempt cannot reclassify recovered local content as cloud", () => {
+  incoming(1);
+  const first = reserve();
+  storage.ai.remember(first, "cloud", []);
+  restart();
+  const q = storage.queue(options);
+  const expires = DELIVERY_TIME + 300000;
+  expect(q.recover(expires, []).status).toBe("queued");
+  const second = reserve(expires + 2000 - base);
+  storage.ai.remember(second, "local", []);
+  storage.ai.remember(first, "cloud", ["late"]);
+  prepare(second, ["second"], expires + 2000 - base);
+  q.delivered(take(expires + 2000), CONFIRMED, expires + 2000);
+  restart();
+  const next = { ...second, id: "next" };
+  expect(storage.ai.history(next, true)).toEqual([]);
+  expect(storage.ai.history(next, false)).toEqual([{ inputs: ["1"], answers: ["delivered"] }]);
+});
+
+test.each(["pending", "partial", "uncertain", "cleared"] as const)("memory fencing through restart with %s delivery", (phase) => {
+  incoming(1);
+  const task = reserve();
+  storage.ai.remember(task, "cloud", []);
+  const q = prepare(task);
+  if (phase !== "pending") {
+    q.delivered(take(), CONFIRMED, DELIVERY_TIME);
+  }
+  if (phase === "uncertain") {
+    take(base + 4000);
+  }
+  if (phase === "cleared") {
+    storage.clearHistory(chat());
+  }
+  restart();
+  const restored = storage.queue(options);
+  restored.recover(base + 5000, []);
+  const next = { ...task, id: "next" };
+  expect(storage.ai.history(next, false)).toEqual([]);
+  expect(storage.ai.history(next, true)).toEqual([]);
+});
+test("inline never reads ordinary turns or attachments", () => {
+  incoming(1);
+  const task = reserve();
+  storage.ai.remember(task, "cloud", []);
+  const q = prepare(task, ["ok"]);
+  q.delivered(take(), CONFIRMED, DELIVERY_TIME);
+  const other = { ...task, id: "next", conversation: { ...task.conversation, mode: "inline" as const } };
+  expect(storage.ai.history(other, false)).toEqual([]);
+  expect(storage.ai.referencedMedia(other, false, 10)).toBeUndefined();
 });

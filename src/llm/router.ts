@@ -3,8 +3,8 @@ import { z } from "zod";
 import type { AppConfig } from "../config/index.ts";
 import { JOB_ERROR, JOB_TYPE } from "../constants.ts";
 import { type Processor, ProcessorFailure, validateResult } from "../conversation/processor.ts";
-import { type AIStore, type Alert, model, modes, unit } from "../storage/ai.ts";
-import { completeText, type Message, readBytes, send, textOf } from "./client.ts";
+import { type AIStore, type Alert, limits as budget, model, modes, unit } from "../storage/ai.ts";
+import { completeText, countLocal, type Message, readBytes, send, textOf } from "./client.ts";
 import { decisionFor, parseDecision } from "./decision.ts";
 import { mediaReader, prepare } from "./media.ts";
 
@@ -55,7 +55,12 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
     };
     const alert = (reason: Alert) => ai.notify(task, config.telegram.ownerUserId, reason, Date.now());
     check();
-    const media = task.type === JOB_TYPE.TRANSCRIBE || task.messages.some((m) => m.media);
+    const mode = task.conversation.mode;
+    const settings = ai.read(task.conversation.bot_id);
+    const route = ai.localOnly(task) ? "LOCAL" : settings[mode];
+    const maximum = config.conversation.maxInteractions;
+    const reference = task.type === JOB_TYPE.TRANSCRIBE || task.messages.some((m) => m.media) ? undefined : ai.referencedMedia(task, route !== "LOCAL", maximum);
+    const media = !!reference || task.type === JOB_TYPE.TRANSCRIBE || task.messages.some((m) => m.media);
     let content: Message["content"] = "";
     if (media) {
       if (mediaBusy) {
@@ -73,6 +78,21 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
           return { kind: "reply", texts: [value.speech] };
         }
         content = await prepare(task.messages, read);
+        if (reference) {
+          try {
+            const { frames } = await read(reference, true);
+            if (!frames.length) {
+              throw invalid();
+            }
+            content.unshift(...frames.map((url) => ({ type: "image_url" as const, image_url: { url } })));
+          } catch {
+            check();
+            const last = content.at(-1);
+            if (last?.type === "text") {
+              last.text = JSON.stringify({ ...JSON.parse(last.text), quotedMediaUnavailable: true });
+            }
+          }
+        }
         if (content.some((p) => p.type === "text" && p.text.includes('"speech":'))) {
           ai.status.stt = "OK";
         }
@@ -88,7 +108,17 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
       content = task.messages.length === 1 ? (task.messages[0]?.text ?? "") : task.messages.map((m) => JSON.stringify(m.text)).join("\n");
     }
     const plan = decisionFor(task);
-    const messages: Message[] = [
+    const sensitive = (s: string) =>
+      s.includes("api.telegram.org/") ||
+      s.includes("/etc/iigorbot/") ||
+      s.includes("/opt/iigorbot/") ||
+      s.includes("sk-or-") ||
+      [key, config.telegram.botToken].some((secret) => secret.length > 8 && s.includes(secret));
+    if (sensitive(textOf({ role: "user", content }))) {
+      throw invalid();
+    }
+    const speech = typeof content === "string" ? [] : content.filter((p) => p.type === "text").map((p) => JSON.parse(p.text).speech ?? null);
+    const base: Message[] = [
       {
         role: "system",
         content:
@@ -105,10 +135,19 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
     }
     const images = typeof content === "string" ? 0 : content.filter((p) => p.type === "image_url").length;
     const kind = images ? "vision" : media ? "speech" : "text";
-    const mode = task.conversation.mode;
-    const settings = ai.read(task.conversation.bot_id);
-    const route = settings[mode];
+
     const name = settings.models[mode] ?? env[`OPENROUTER_${mode.toUpperCase()}_${kind.toUpperCase()}`] ?? ai.status.defaults[mode] ?? model;
+    const context = (cloud: boolean) => {
+      const turns = ai
+        .history(task, cloud)
+        .filter((t) => ![...t.inputs, ...t.answers].some(sensitive))
+        .slice(-maximum)
+        .flatMap(({ inputs, answers }): Message[] => [
+          { role: "user", content: inputs.join("\n") },
+          { role: "assistant", content: answers.join("\n") },
+        ]);
+      return [...base.slice(0, 1), ...turns, ...base.slice(1)];
+    };
     const parse = (raw: string) => {
       const result = parseDecision(task, raw, plan);
       validateResult(task, result);
@@ -141,7 +180,20 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
             }
           }
           check();
-          const upper = 36000 * (messages.reduce((n, m) => n + Buffer.byteLength(textOf(m)), 4096) + images * 8192) + 300000 * 256;
+          if (ai.localOnly(task) || ai.read(task.conversation.bot_id)[mode] === "LOCAL") {
+            throw invalid();
+          }
+          const messages = context(true);
+          // Conservative admission ceiling. Provider usage remains authoritative.
+          const ceiling = () => messages.reduce((n, m) => n + Buffer.byteLength(textOf(m)) + 32, 4096) + images * 8192;
+          const bound = () => 36000 * ceiling() + 300000 * 256;
+          while (messages.length > 2 && (ceiling() + 256 > 1048576 || bound() > (budget.request * settings.percent) / 100)) {
+            messages.splice(1, 2);
+          }
+          if (ceiling() + 256 > 1048576) {
+            throw invalid();
+          }
+          const upper = bound();
           id = ai.reserve(task, Date.now(), kind, name, upper);
           if (!id) {
             reason = "budget";
@@ -199,6 +251,8 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
             throw invalid();
           }
           const result = parse(choice.message.content);
+          check();
+          ai.remember(task, "cloud", speech);
           if (blocked.delete(scope)) {
             alert("online");
           }
@@ -239,7 +293,38 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
         ai.status.vision = "OK";
         check();
       }
-      return parse(await completeText(config.ai, messages, signal, plan.format));
+      const messages = context(false);
+      const fitsContext = async (n: number) => {
+        const candidate = [...messages.slice(0, 1), ...messages.slice(-1 - 2 * n)];
+        if (candidate.some((m) => textOf(m).includes("<|"))) {
+          throw invalid();
+        }
+        const size = await countLocal(config.ai.apiUrl, candidate, signal);
+        check();
+        return size + images * 384 + 256 <= config.ai.contextTokens;
+      };
+      let high = messages.length / 2 - 1;
+      if (!(await fitsContext(high))) {
+        let low = -1;
+        while (high - low > 1) {
+          const middle = Math.floor((low + high) / 2);
+          if (await fitsContext(middle)) {
+            low = middle;
+          } else {
+            high = middle;
+          }
+        }
+        if (low < 0) {
+          throw invalid();
+        }
+        messages.splice(1, messages.length - 2 - 2 * low);
+      }
+
+      check();
+      const result = parse(await completeText(config.ai, messages, signal, plan.format, true));
+      check();
+      ai.remember(task, route === "LOCAL" ? "local" : "fallback", speech);
+      return result;
     } catch (error) {
       check();
       alert(images ? "media" : "local");
