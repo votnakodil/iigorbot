@@ -201,7 +201,16 @@ export function jobStore(database: Database, conversations: Conversations, merge
     });
   }
 
-  function queueIncoming(conversation: Conversation, messageId: string, content: string, update: UpdateInput, date: number, now: number, inline?: { messageId: string; resultId: string }) {
+  function queueIncoming(
+    conversation: Conversation,
+    messageId: string,
+    content: string,
+    update: UpdateInput,
+    date: number,
+    now: number,
+    inline?: { messageId: string; resultId: string },
+    media?: import("../interactions.ts").Attachment,
+  ) {
     const key = JSON.stringify([conversation.id, messageId]);
     const duplicate = get(database, FIND_DUPLICATE, key, conversation.id, messageId, conversation.id, messageId);
 
@@ -219,6 +228,9 @@ export function jobStore(database: Database, conversations: Conversations, merge
       created_at: date,
       turn_id: group.leader ?? key,
     });
+    if (media) {
+      run(database, "UPDATE messages SET media=? WHERE id=?", JSON.stringify(media), message.id);
+    }
     const job: Job = {
       id: key,
       conversation_id: conversation.id,

@@ -21,7 +21,7 @@ const FAREWELL = /^(?:до свидания|пока|до завтра|спок�
 
 export function acknowledgement(task: Task) {
   const { state } = task.conversation;
-  if (task.type !== JOB_TYPE.BUSINESS || state === CONVERSATION_STATE.IDLE) {
+  if (task.type !== JOB_TYPE.BUSINESS || task.messages.some((m) => m.media) || state === CONVERSATION_STATE.IDLE) {
     return undefined;
   }
   const phrases = task.messages.flatMap(({ text }) => text.trim().split(/[,!….\n]+\s*/u)).filter(Boolean);

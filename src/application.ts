@@ -1,7 +1,7 @@
 import { env, stderr, stdout } from "node:process";
 import { type AppConfig, ConfigurationError, loadConfig } from "./config/index.ts";
 import type { Processors } from "./conversation/processor.ts";
-import { createTextProcessors } from "./llm/processor.ts";
+import { providers } from "./llm/router.ts";
 import { Storage } from "./storage/index.ts";
 import { TelegramFailure, type TelegramTransport } from "./telegram/api.ts";
 import { TelegramGateway } from "./telegram/index.ts";
@@ -57,7 +57,7 @@ export async function runApplication(options: ApplicationOptions = {}) {
       const { conversation, telegram, tools } = config;
       const gateway = new TelegramGateway({
         storage,
-        processors: options.processors ?? createTextProcessors(config.ai),
+        processors: options.processors ?? providers(config, storage.ai, environment),
         processorTimeoutMs: conversation.processorTimeoutMs,
         maxHeavyOperations: conversation.maxHeavyOperations,
         transport: transportFactory(telegram.botToken),

@@ -39,7 +39,7 @@ const FINISH = "UPDATE notifications SET state=?,finished_at=? WHERE batch=? AND
 const INTERRUPTED = "UPDATE notifications SET state='uncertain',finished_at=? WHERE bot_id=? AND owner_id=? AND state='sending'";
 const OWNER_CONNECTION = "SELECT 1 FROM business_connections WHERE bot_id=? AND connection_id=? AND owner_id=?";
 const PARTIAL = "SELECT 1 FROM outbox WHERE job_id=? AND state='sent' AND json_extract(destination,'$.reactionTo') IS NULL";
-const reasonSchema = zod.enum(NOTICE);
+const reasonSchema = zod.union([zod.enum(NOTICE), zod.enum(["balance", "budget", "auth", "offline", "fallback", "online", "local", "media"])]);
 export type Notification = { batch: string; reason: zod.infer<typeof reasonSchema>; count: number; target: string };
 export type NoticeResult = "sent" | "uncertain" | "dead";
 

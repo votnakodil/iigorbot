@@ -5,7 +5,15 @@ import { JOB_ERROR } from "../constants.ts";
 import { ProcessorFailure } from "../conversation/processor.ts";
 import { MAX_TEXT_LENGTH } from "../telegram/constants.ts";
 
-type Message = { role: "system" | "user"; content: string };
+export type Part = { type: "text"; text: string } | { type: "image_url"; image_url: { url: string } };
+export type Message = { role: "system" | "user"; content: string | Part[] };
+export function textOf(item: Message) {
+  return typeof item.content === "string" ? item.content : item.content.map((p) => (p.type === "text" ? p.text : "")).join("");
+}
+export function send(url: URL, request: object, signal: AbortSignal, key?: string) {
+  const headers = { "Content-Type": "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) };
+  return fetch(url, { method: "POST", headers, body: JSON.stringify(request), signal, redirect: "manual" });
+}
 const MAX_TOKENS = 256;
 const TEMPLATE_RESERVE = 64;
 const SAMPLING = { temperature: 0, top_p: 1, top_k: 20, presence_penalty: 0 };
@@ -51,7 +59,7 @@ function httpFailure(status: number) {
   return status >= 500 ? JOB_ERROR.UNAVAILABLE : JOB_ERROR.INVALID;
 }
 
-async function readCompletion(response: Response) {
+export async function readBytes(response: Response, max = 64 * 1024) {
   const reader = response.body?.getReader();
   if (!reader) {
     throw new ProcessorFailure(JOB_ERROR.OUTPUT);
@@ -64,37 +72,40 @@ async function readCompletion(response: Response) {
       break;
     }
     size += value.length;
-    if (size > 64 * 1024) {
+    if (size > max) {
       await reader.cancel();
       throw new ProcessorFailure(JOB_ERROR.OUTPUT);
     }
     chunks.push(value);
   }
-  return completion.safeParse(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+  return Buffer.concat(chunks);
 }
 
 export async function completeText(config: AppConfig["ai"], messages: Message[], signal: AbortSignal, responseFormat?: object) {
   const { apiUrl, modelId, contextTokens, timeoutMs } = config;
   const url = endpoint(apiUrl);
   // UTF-8 bytes conservatively bound text tokens. Reserve space for the two-turn template.
-  const inputBytes = messages.reduce((size, item) => size + Buffer.byteLength(item.content), 0);
-  if (inputBytes + TEMPLATE_RESERVE + MAX_TOKENS > contextTokens || messages.some((item) => !item.content.trim() || item.content.includes("<|"))) {
+  const inputBytes = messages.reduce(
+    (size, item) => size + Buffer.byteLength(textOf(item)) + (typeof item.content === "string" ? 0 : item.content.filter((p) => p.type === "image_url").length * 384),
+    0,
+  );
+  if (inputBytes + TEMPLATE_RESERVE + MAX_TOKENS > contextTokens || messages.some((item) => !textOf(item).trim() || textOf(item).includes("<|"))) {
     throw new ProcessorFailure(JOB_ERROR.INVALID);
   }
 
   const request = { model: modelId, messages, max_tokens: MAX_TOKENS, stream: false, ...(responseFormat && { ...SAMPLING, response_format: responseFormat }) };
-  const headers = { "Content-Type": "application/json" };
+
   const timeout = AbortSignal.timeout(timeoutMs);
   const abort = AbortSignal.any([signal, timeout]);
   try {
     signal.throwIfAborted();
-    const response = await fetch(url, { method: "POST", headers, body: JSON.stringify(request), signal: abort, redirect: "manual" });
+    const response = await send(url, request, abort);
     if (!response.ok) {
       await response.body?.cancel();
       throw new ProcessorFailure(httpFailure(response.status));
     }
 
-    const parsed = await readCompletion(response);
+    const parsed = completion.safeParse(JSON.parse((await readBytes(response)).toString("utf8")));
     abort.throwIfAborted();
     if (!parsed.success) {
       throw new ProcessorFailure(JOB_ERROR.OUTPUT);

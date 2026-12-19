@@ -2,7 +2,7 @@ import { closeSync, mkdirSync, openSync, rmSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { backup, Database } from "node:sqlite";
 import { COMMAND_STATUS, CONVERSATION_MODE, MAX_INTERACTIONS, MERGE_DEFAULTS, POLLING_RECOVERY_MS, UPDATE_DISPOSITION } from "../constants.ts";
-import type { BusinessConnection, StoredAction, StoredEvent } from "../interactions.ts";
+import type { Attachment, BusinessConnection, StoredAction, StoredEvent } from "../interactions.ts";
 import { type AdminPolicy, DEFAULT_POLICY } from "../preferences.ts";
 import { conversationStore } from "./conversations.ts";
 import { cursorStore } from "./cursor.ts";
@@ -27,7 +27,7 @@ type BatchItem<Action> = {
   messages?: readonly MessageInput[];
   effect?: StoredEvent;
   administer?: AdminHandler<Action>;
-  incoming?: { date?: number; identity: ConversationIdentity; messageId: string; content: string };
+  incoming?: { media?: Attachment; date?: number; identity: ConversationIdentity; messageId: string; content: string };
 };
 
 type CommitOptions<Action> = { epoch: number; recover: boolean; actions?: (StoredAction | Action)[]; policy?: AdminPolicy };
@@ -54,6 +54,9 @@ function reserveFile(path: string) {
 }
 
 export class Storage {
+  get ai() {
+    return this.#settings.ai;
+  }
   #database: Database;
 
   readonly #conversations;
@@ -292,7 +295,7 @@ export class Storage {
             throw new Error("Invalid ordinary incoming update");
           }
           const conversation = this.createConversation(incoming.identity, now);
-          this.#jobs.queueIncoming(conversation, incoming.messageId, incoming.content, update, incoming.date ?? update.received_at, now);
+          this.#jobs.queueIncoming(conversation, incoming.messageId, incoming.content, update, incoming.date ?? update.received_at, now, undefined, incoming.media);
         }
 
         for (const message of messages) {

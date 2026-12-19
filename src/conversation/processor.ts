@@ -7,7 +7,7 @@ import { validReaction } from "../telegram/api.ts";
 import { MAX_TEXT_LENGTH } from "../telegram/constants.ts";
 import { MESSAGE } from "../telegram/messages.ts";
 
-export type InputMessage = { messageId: string; text: string; date: number };
+export type InputMessage = { media?: import("../interactions.ts").Attachment | undefined; messageId: string; text: string; date: number };
 type Input =
   | { type: typeof JOB_TYPE.ORDINARY | typeof JOB_TYPE.BUSINESS; messages: InputMessage[] }
   | { type: typeof JOB_TYPE.INLINE; messages: InputMessage[]; inlineId: string }
@@ -28,7 +28,7 @@ const reply = zod.strictObject({
 const none = zod.strictObject({ kind: zod.literal(RESULT.NONE), intent });
 const handoff = zod.strictObject({ kind: zod.literal(RESULT.HANDOFF) });
 const result = zod.discriminatedUnion("kind", [reply, none, handoff]);
-export type Processor = (task: Task, signal: AbortSignal) => Promise<zod.input<typeof result>>;
+export type Processor = (task: Task, signal: AbortSignal, current?: () => boolean) => Promise<zod.input<typeof result>>;
 export type Processors = Partial<Record<Task["type"], Processor>>;
 type Action = Pick<Outbox, "destination" | "content">;
 

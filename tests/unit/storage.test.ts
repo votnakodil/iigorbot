@@ -240,11 +240,11 @@ describe("jobs, outbox and updates", () => {
 describe("migration and transaction mechanism", () => {
   test("rolls back schema and version on invalid migration", () => {
     using database = new Database(":memory:");
-    expect(() => migrate(database, [...migrations, { version: 7, sql: "CREATE TABLE test_failure (id INTEGER); INVALID SQL;" }])).toThrow(/INVALID.*syntax error/);
+    expect(() => migrate(database, [...migrations, { version: 8, sql: "CREATE TABLE test_failure (id INTEGER); INVALID SQL;" }])).toThrow(/INVALID.*syntax error/);
     expect(database.prepare("PRAGMA user_version").get()?.user_version).toBe(0);
     expect(database.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all()).toEqual([]);
     migrate(database);
-    expect(database.prepare("PRAGMA user_version").get()?.user_version).toBe(6);
+    expect(database.prepare("PRAGMA user_version").get()?.user_version).toBe(7);
     expect(() => migrate(database, [{ version: 2, sql: "SELECT 1" }])).toThrow("sequence");
   });
 

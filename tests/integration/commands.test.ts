@@ -261,7 +261,7 @@ test("transcription waits, survives restart, claims one media job, cancel and ex
   runCommand("/transcribe");
   restart();
   const audio = messageUpdate(undefined, { voice: { file_id: "synthetic-voice", duration: 12 } });
-  expect(commit([audio])[0]).toMatchObject({ text: expect.stringContaining("STT ещё не подключён") });
+  expect(commit([audio])[0]).toMatchObject({ text: expect.stringContaining("принято в очередь") });
   expect(commit([audio])).toEqual([]);
   const conversation = chat();
   expect(storage.getJob(JSON.stringify([conversation.id, String(audio.message.message_id), "transcribe"]))?.payload).toEqual({
@@ -276,7 +276,7 @@ test("transcription waits, survives restart, claims one media job, cancel and ex
   runCommand("/transcribe");
   time += 16 * 60000;
   commit([messageUpdate(undefined, { audio: { file_id: "expired" } })]);
-  expect(jobCount()).toBe(1);
+  expect(jobCount()).toBe(3);
 });
 
 test("reply transcription accepts owner media, rejects reply from other users", () => {
@@ -557,7 +557,7 @@ test("v3 migration preserves existing conversation, settings and cursor", () => 
 
   const upgraded = Storage.open(oldPath);
   try {
-    expect(upgraded.diagnostics().schemaVersion).toBe(6);
+    expect(upgraded.diagnostics().schemaVersion).toBe(7);
     expect(upgraded.getConversation(ordinary)?.id).toBe("existing");
     expect(upgraded.getSettings("existing")?.allow_auto).toBe(true);
     expect(upgraded.getCursor("42")?.last_committed_offset).toBe("13");
@@ -816,4 +816,15 @@ test("an invalid command entity length cannot open a menu or reach AI", () => {
   expect(commit([update])).toEqual([]);
   expect(jobCount()).toBe(0);
   expect(storage.getConversation(ordinary)).toBeUndefined();
+});
+test("AI controls bind to owner and survive restart", () => {
+  runCommand("/settings");
+  click("🧠 AI");
+  commit([callback(data("ordinary LOCAL"), menuId, peer)]);
+  expect(storage.ai.read("42").ordinary).toBe("AUTO");
+  click("ordinary LOCAL");
+  click("business CLOUD");
+  click("Лимит 50%");
+  restart();
+  expect(storage.ai.read("42")).toMatchObject({ ordinary: "LOCAL", business: "CLOUD", inline: "AUTO", percent: 50 });
 });

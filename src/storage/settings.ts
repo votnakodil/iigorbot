@@ -3,6 +3,7 @@ import { z as zod } from "zod";
 import { CONVERSATION_MODE, DAY_MS, DIALOG_PAGE_SIZE } from "../constants.ts";
 import type { BusinessConnection } from "../interactions.ts";
 import { type AdminPolicy, type Preferences, preferencesSchema } from "../preferences.ts";
+import { aiStore } from "./ai.ts";
 import { commandStore } from "./commands.ts";
 import type { Conversations } from "./conversations.ts";
 import { all, get, run } from "./database.ts";
@@ -284,6 +285,7 @@ export function settingsStore(database: Database, conversations: Conversations, 
   }
 
   return {
+    ai: aiStore(database),
     ...commandStore(database, jobs),
     sealGroup: jobs.sealGroup,
     incrementGeneration: conversations.invalidateConversation,

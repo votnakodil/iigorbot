@@ -35,7 +35,15 @@ export function parseCommand(text: string, username: string, entities?: CommandE
 export { type AudioInput, audioSchema, mediaSchema } from "../interactions.ts";
 export { type AdminPolicy, DEFAULT_POLICY } from "../preferences.ts";
 
+import { modeSchema, routes } from "../storage/ai.ts";
 export const menuAction = zod.discriminatedUnion("kind", [
+  zod.object({
+    kind: zod.literal("ai"),
+    mode: modeSchema.optional(),
+    route: zod.enum(routes).optional(),
+    model: zod.string().optional(),
+    percent: zod.union([zod.literal(25), zod.literal(50), zod.literal(100)]).optional(),
+  }),
   zod.object({ kind: zod.literal(MENU_ACTION.VIEW), page: zod.enum(PAGE), offset: zod.int().nonnegative().optional() }),
   zod.object({ kind: zod.literal(MENU_ACTION.BUSINESS_POLICY), all: zod.boolean() }),
   zod.object({ kind: zod.literal(MENU_ACTION.DIALOG), id: zod.string() }),
@@ -53,11 +61,19 @@ export const menuAction = zod.discriminatedUnion("kind", [
 export type MenuAction = zod.infer<typeof menuAction>;
 export type PageAction = Extract<MenuAction, { kind: typeof MENU_ACTION.VIEW }>;
 
-export type MenuView = { text: string; buttons: { label: string; action: MenuAction }[][] };
+export type MenuView = { refreshAI?: boolean; text: string; buttons: { label: string; action: MenuAction }[][] };
 export type AdminEvent =
   | { kind: typeof EVENT.COMMAND; ownerId: string; messageId: string; command: CommandName; audio?: AudioInput }
   | { kind: typeof EVENT.AUDIO; ownerId: string; audio: AudioInput }
   | { kind: typeof EVENT.ORDINARY_CALLBACK; ownerId: string; callbackId: string; chatId: string; messageId: string; data: string; authorized: boolean };
-export type AdminResponse = { kind: typeof RESPONSE.ADMIN_SEND | typeof RESPONSE.ADMIN_EDIT; ownerId: string; messageId?: string; token?: string; text: string; keyboard: InlineKeyboardMarkup };
+export type AdminResponse = {
+  refreshAI?: boolean;
+  kind: typeof RESPONSE.ADMIN_SEND | typeof RESPONSE.ADMIN_EDIT;
+  ownerId: string;
+  messageId?: string;
+  token?: string;
+  text: string;
+  keyboard: InlineKeyboardMarkup;
+};
 
 export { probabilityAllows } from "../probability.ts";

@@ -541,7 +541,7 @@ test("upgrades populated version 4 with existing delivery, preferences and react
     database.exec(seed);
   }
   storage = Storage.open(legacy);
-  expect(storage.diagnostics().schemaVersion).toBe(6);
+  expect(storage.diagnostics().schemaVersion).toBe(7);
   expect(storage.history("c")[0]?.content).toBe("old");
   expect(storage.getJob("j")?.status).toBe("sent");
   expect(storage.getOutbox("j")[0]?.content).toBe("answer");

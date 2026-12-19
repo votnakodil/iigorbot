@@ -185,6 +185,17 @@ export class TelegramGateway {
       return;
     }
 
+    if (action.refreshAI) {
+      const status = storage.ai.status;
+      try {
+        if (status.refresh) {
+          await status.refresh(signal);
+        }
+      } catch {
+        status.balance = "недоступен";
+      }
+      action.text += `\nБаланс OpenRouter, USD — ${status.balance}`;
+    }
     if (action.kind === RESPONSE.ADMIN_EDIT) {
       if (action.messageId) {
         await transport.editAdminMessage?.(ownerId, Number(action.messageId), action.text, action.keyboard, signal);

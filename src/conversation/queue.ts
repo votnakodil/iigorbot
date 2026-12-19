@@ -111,7 +111,7 @@ export function startQueue(options: Options) {
 
     try {
       // Abort is cooperative. Keep the slot until the processor actually returns.
-      const output = await processor(structuredClone(task), abort);
+      const output = await processor(structuredClone(task), abort, () => !abort.aborted && now() < expires && queue.isCurrent(task, now()));
       if (!abort.aborted && now() < expires) {
         failure = JOB_ERROR.OUTPUT;
         result = validateResult(task, output);

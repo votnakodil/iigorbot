@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { Update } from "grammy/types";
 import { z as zod } from "zod";
 import { CONVERSATION_MODE, EVENT, MESSAGE_DIRECTION, type MessageDirection, SECOND_MS, UPDATE_DISPOSITION } from "../constants.ts";
-import type { StoredEvent } from "../interactions.ts";
+import type { Attachment, StoredEvent } from "../interactions.ts";
 import type { AdminHandler, ConversationIdentity, UpdateInput } from "../storage/index.ts";
 import { type AdminResponse, type AudioInput, mediaSchema, parseCommand } from "./commands.ts";
 import { CALLBACK_MAX_BYTES, COMMAND_ENTITY, POLL_LIMIT, PRIVATE_CHAT } from "./constants.ts";
@@ -29,6 +29,10 @@ const message = zod.object({
   text: zod.string().optional(),
   date: positive.max(MAX_DATE_SECONDS).optional(),
   sender_business_bot: user.optional(),
+  caption: zod.string().optional(),
+  media_group_id: zod.string().min(1).max(128).optional(),
+  video: zod.unknown().optional(),
+  video_note: zod.unknown().optional(),
   photo: zod.unknown().optional(),
   voice: zod.unknown().optional(),
   audio: zod.unknown().optional(),
@@ -88,8 +92,29 @@ type NormalizedUpdate = {
   effect?: StoredEvent;
   administer?: AdminHandler<AdminResponse>;
   normalized?: { identity: ConversationIdentity; messageId: string; senderId: string; chatId: string; content: string | undefined };
-  incoming?: { date?: number; identity: ConversationIdentity; messageId: string; content: string };
+  incoming?: { media?: Attachment; date?: number; identity: ConversationIdentity; messageId: string; content: string };
 };
+
+function extractMedia(source: zod.infer<typeof message>): Attachment | undefined {
+  for (const kind of ["photo", "video", "video_note", "voice", "audio", "document"] as const) {
+    const value = source[kind];
+    if (value === undefined) {
+      continue;
+    }
+    const parsed =
+      kind === "photo"
+        ? zod
+            .array(mediaSchema)
+            .safeParse(value)
+            .data?.filter((x) => (x.file_size ?? 0) <= 20_000_000)
+            .at(-1)
+        : mediaSchema.safeParse(value).data;
+    if (parsed) {
+      return { ...parsed, kind, album: source.media_group_id };
+    }
+  }
+  return undefined;
+}
 
 function audioInput(source: { voice?: unknown; audio?: unknown; message_id: number }): AudioInput | undefined {
   if (source.voice === undefined && source.audio === undefined) {
@@ -245,7 +270,8 @@ export function normalizeBatch(raw: unknown, botId: string, ownerId: string, now
     const chatId = String(chat.id);
     const identity: ConversationIdentity = { bot_id: botId, mode, connection_id: connectionId, scope_id: chatId };
     const normalized = { identity, messageId: String(telegramMessage.message_id), senderId: String(from.id), chatId, content: text };
-    const media = photo !== undefined || voice !== undefined || audioFile !== undefined || document !== undefined;
+    const file = extractMedia(telegramMessage);
+    const media = telegramMessage.video !== undefined || telegramMessage.video_note !== undefined || photo !== undefined || voice !== undefined || audioFile !== undefined || document !== undefined;
     const privateChat = chat.type === PRIVATE_CHAT && telegramMessage.sender_chat === undefined;
 
     if (mode === CONVERSATION_MODE.BUSINESS) {
@@ -271,7 +297,8 @@ export function normalizeBatch(raw: unknown, botId: string, ownerId: string, now
         ownerId,
         senderId: normalized.senderId,
         messageId: normalized.messageId,
-        content: media || command ? undefined : text,
+        content: file ? (telegramMessage.caption ?? "") : media || command ? undefined : text,
+        ...(file ? { media: file } : {}),
         date: telegramMessage.date * SECOND_MS,
         direction,
         edited: type === UPDATE.EDIT,
@@ -304,8 +331,16 @@ export function normalizeBatch(raw: unknown, botId: string, ownerId: string, now
     }
 
     const audio = audioInput(telegramMessage);
-    if (audio) {
-      return event({ kind: EVENT.AUDIO, ownerId, audio });
+    if (file) {
+      const accepted = audio ? event({ kind: EVENT.AUDIO, ownerId, audio }) : classified(UPDATE_DISPOSITION.ACCEPTED, normalized);
+      accepted.incoming = {
+        identity,
+        messageId: normalized.messageId,
+        content: telegramMessage.caption ?? "",
+        media: file,
+        ...(telegramMessage.date ? { date: telegramMessage.date * SECOND_MS } : {}),
+      };
+      return accepted;
     }
     if (media || !text?.trim()) {
       return classified(UPDATE_DISPOSITION.UNSUPPORTED);

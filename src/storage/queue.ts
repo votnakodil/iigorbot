@@ -5,7 +5,7 @@ import { CONVERSATION_MODE, INTENT, JOB_ERROR, JOB_STATUS, JOB_TYPE, MAX_ATTEMPT
 import type { Delivery } from "../conversation/dispatcher.ts";
 import { acknowledgement, type Intent, nextState } from "../conversation/lifecycle.ts";
 import type { Task, validateResult } from "../conversation/processor.ts";
-import { audioSchema } from "../interactions.ts";
+import { attachment, audioSchema } from "../interactions.ts";
 import type { AdminPolicy } from "../preferences.ts";
 import type { Conversations } from "./conversations.ts";
 import { all, get, run } from "./database.ts";
@@ -21,7 +21,15 @@ export type QueueOptions = { processorTimeoutMs?: number | undefined; log?: (eve
 const initialState = zod.object({ previousState: conversationRow.shape.state });
 const deliveryIntent = zod.object({ intent: zod.enum(INTENT) });
 const CONFIRMED_REPLY = `SELECT 1 FROM jobs WHERE id=? AND ${DELIVERY_COMPLETE}`;
-const inputMessage = zod.object({ messageId: zod.string().min(1), text: zod.string(), date: zod.int() });
+const inputMessage = zod.object({
+  media: zod
+    .string()
+    .nullable()
+    .transform((v) => (v ? attachment.parse(JSON.parse(v)) : undefined)),
+  messageId: zod.string().min(1),
+  text: zod.string(),
+  date: zod.int(),
+});
 const groupMessages = zod.array(inputMessage).min(1).max(MAX_GROUP_SIZE);
 const inline = zod.object({ inline_message_id: zod.string().min(1), result_id: zod.string().min(1) });
 
@@ -79,7 +87,7 @@ const RETRY = `
   WHERE ${GROUP} AND status='running'
 `;
 const GROUP_MESSAGES = `
-  SELECT source_message_id AS messageId, content AS text, created_at AS date
+  SELECT source_message_id AS messageId, content AS text, media, created_at AS date
   FROM messages WHERE conversation_id = ? AND turn_id = ? AND role = 'user'
   ORDER BY id LIMIT ?
 `;

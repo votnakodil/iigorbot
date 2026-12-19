@@ -42,10 +42,10 @@ const FIND_DELETION = `
 
 const EDIT_CONTENT = `
   UPDATE messages
-  SET content = ?
+  SET content = ?, media = ?
   WHERE conversation_id = ?
     AND source_message_id = ?
-    AND content <> ?
+    AND (content <> ? OR media IS NOT ?)
 `;
 
 const SAVE_INLINE_QUERY = `
@@ -133,7 +133,8 @@ export function eventStore(database: Database, conversations: Conversations, job
       if (event.edited) {
         // A revoked dialog never stores fresh edited user content.
         const content = settings.businessAuthorized(chat, connection, event.ownerId) ? (event.content ?? "") : "";
-        if (run(database, EDIT_CONTENT, content, chat.id, event.messageId, content).changes) {
+        const media = event.media && settings.businessAuthorized(chat, connection, event.ownerId) ? JSON.stringify(event.media) : null;
+        if (run(database, EDIT_CONTENT, content, media, chat.id, event.messageId, content, media).changes) {
           conversations.invalidateConversation(chat.id, now);
         }
         return;
@@ -142,11 +143,11 @@ export function eventStore(database: Database, conversations: Conversations, job
         run(database, "INSERT OR IGNORE INTO message_tombstones (conversation_id, message_id) VALUES (?, ?)", chat.id, event.messageId);
         return;
       }
-      if (!event.content?.trim()) {
+      if (!event.media && !event.content?.trim()) {
         jobs.sealGroup(chat);
         return;
       }
-      jobs.queueIncoming(chat, event.messageId, event.content, update, event.date, now);
+      jobs.queueIncoming(chat, event.messageId, event.content ?? "", update, event.date, now, undefined, event.media);
       return;
     }
 

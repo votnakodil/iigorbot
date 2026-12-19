@@ -26,7 +26,7 @@ test("creates private file and parent, uses WAL", () => {
   storage = Storage.open(databasePath);
 
   expect(existsSync(databasePath)).toBe(true);
-  expect(storage.diagnostics()).toEqual({ sqliteVersion: expect.stringMatching(/^3\./), schemaVersion: 6, journalMode: "wal", synchronous: 2, foreignKeys: 1, busyTimeout: 2000 });
+  expect(storage.diagnostics()).toEqual({ sqliteVersion: expect.stringMatching(/^3\./), schemaVersion: 7, journalMode: "wal", synchronous: 2, foreignKeys: 1, busyTimeout: 2000 });
   expect(statSync(databasePath).mode & 0o777).toBe(0o600);
   expect(statSync(join(temporaryDirectory, "nested")).mode & 0o777).toBe(0o700);
 });
@@ -44,16 +44,16 @@ test("persists a conversation across reopening", () => {
   expect(restoredConversation).toEqual(conversation);
 });
 
-test("stores 18 strict tables with schema 6 and valid references", () => {
+test("stores 20 strict tables with schema 7 and valid references", () => {
   storage = Storage.open(databasePath);
 
   using database = new Database(databasePath);
 
   expect(database.prepare("PRAGMA journal_mode").get()?.journal_mode).toBe("wal");
-  expect(database.prepare("PRAGMA user_version").get()?.user_version).toBe(6);
+  expect(database.prepare("PRAGMA user_version").get()?.user_version).toBe(7);
   expect(database.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
   expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
-  expect(database.prepare("SELECT name FROM pragma_table_list WHERE strict=1 AND schema='main'").all()).toHaveLength(18);
+  expect(database.prepare("SELECT name FROM pragma_table_list WHERE strict=1 AND schema='main'").all()).toHaveLength(20);
 });
 
 test("rejects duplicate conversation identities even with different ids", () => {
@@ -110,11 +110,11 @@ test("refuses a newer schema and releases failed initialization connection", () 
   storage.close();
   {
     using database = new Database(databasePath);
-    database.exec("PRAGMA user_version=7");
+    database.exec("PRAGMA user_version=8");
   }
   expect(() => Storage.open(databasePath)).toThrow("Unsupported database schema");
   using database = new Database(databasePath, { timeout: 20 });
-  expect(database.prepare("PRAGMA user_version").get()?.user_version).toBe(7);
+  expect(database.prepare("PRAGMA user_version").get()?.user_version).toBe(8);
   database.exec("BEGIN EXCLUSIVE; ROLLBACK");
 });
 

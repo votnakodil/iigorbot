@@ -217,6 +217,15 @@ CREATE INDEX notice_rate ON notifications(bot_id,owner_id,started_at) WHERE reas
 CREATE INDEX notice_batch ON notifications(batch) WHERE batch IS NOT NULL;
 `,
   },
+  {
+    version: 7,
+    sql: `
+ALTER TABLE messages ADD COLUMN media TEXT CHECK(media IS NULL OR json_valid(media));
+CREATE TABLE ai_settings (bot TEXT PRIMARY KEY, value TEXT NOT NULL CHECK(json_valid(value))) STRICT;
+CREATE TABLE ai_usage (id INTEGER PRIMARY KEY, bot TEXT NOT NULL, started INTEGER NOT NULL, mode TEXT NOT NULL, media TEXT NOT NULL, model TEXT NOT NULL, provider TEXT, reserved INTEGER NOT NULL, cost INTEGER, input INTEGER, output INTEGER, fallback INTEGER NOT NULL DEFAULT 0) STRICT;
+CREATE INDEX ai_period ON ai_usage(started,bot);
+`,
+  },
 ] satisfies readonly Migration[];
 
 export type Migration = { version: number; sql: string };

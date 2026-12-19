@@ -7,8 +7,8 @@ export const MESSAGE = {
   UNAVAILABLE: "Недоступно.",
   CONFIRM_ALL: "Очистить всю локальную память текущего бота? Настройки сохранятся.",
   CONFIRM_DIALOG: "Очистить локальную память выбранного диалога? Настройки сохранятся.",
-  REQUEST_AUDIO: "Отправьте голосовое или аудиосообщение в течение 15 минут. Распознавание будет доступно после подключения STT.",
-  AUDIO_QUEUED: "Аудио принято в очередь. STT ещё не подключён.",
+  REQUEST_AUDIO: "Отправьте голосовое или аудиосообщение в течение 15 минут.",
+  AUDIO_QUEUED: "Аудио принято в очередь.",
   AUDIO_HANDLED: "Аудио уже обработано или очищено.",
   CANCELLED: "Ожидание и подтверждение отменены.",
   UNKNOWN_COMMAND: "Неизвестная команда. Используйте /start или /settings.",
@@ -117,7 +117,9 @@ export function reactionsText(preferences: Preferences, policy: AdminPolicy) {
 ${warning}Доступны в Ordinary. Business и Inline: недоступны.`;
 }
 
+import { alerts } from "../storage/ai.ts";
 export const ERROR_MESSAGES = {
+  ...alerts,
   request: "⚠️ Не удалось обработать запрос. Попробуйте ещё раз.",
   inline: "Не удалось подготовить ответ.",
   business: "⚠️ Не удалось обработать Business-диалог. Проверьте переписку.",

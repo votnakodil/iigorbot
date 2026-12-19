@@ -4,6 +4,8 @@ import type { ConversationIdentity } from "./storage/models.ts";
 
 export const mediaSchema = zod.object({ file_id: zod.string().min(1).max(1024), file_size: zod.int().nonnegative().optional(), duration: zod.int().nonnegative().optional() });
 
+export const attachment = mediaSchema.extend({ kind: zod.enum(["photo", "document", "video", "video_note", "voice", "audio"]), album: zod.string().min(1).max(128).optional() });
+export type Attachment = zod.infer<typeof attachment>;
 export const audioSchema = mediaSchema.extend({ kind: zod.enum(["voice", "audio"]), messageId: zod.string() });
 export type AudioInput = zod.infer<typeof audioSchema>;
 
@@ -20,6 +22,7 @@ export type StoredEvent =
       content: string | undefined;
       date: number;
       direction: MessageDirection;
+      media?: Attachment;
       edited: boolean;
       displayName?: string;
     }

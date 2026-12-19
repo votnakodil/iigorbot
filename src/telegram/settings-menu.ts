@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { z as zod } from "zod";
 import { CONVERSATION_MODE, DEFAULT_REACTION_PROBABILITY, DIALOG_PAGE_SIZE, EVENT, RESPONSE, TOOL } from "../constants.ts";
 import type { Preferences } from "../preferences.ts";
+import { limits, model, modes, routes, unit } from "../storage/ai.ts";
 import type { Conversation } from "../storage/models.ts";
 import type { AdminStore } from "../storage/settings.ts";
 import { type AdminEvent, type AdminPolicy, type MenuAction, type MenuView, menuAction, type PageAction } from "./commands.ts";
@@ -35,6 +36,7 @@ const SETTINGS_BUTTONS: MenuView["buttons"] = [
   [view(PAGE.REACTIONS, BUTTON.REACTIONS)],
   [view(PAGE.MEMORY, BUTTON.MEMORY)],
   [view(PAGE.TOOLS, BUTTON.TOOLS)],
+  [{ label: "🧠 AI", action: { kind: "ai" } }],
   [{ label: BUTTON.CLOSE, action: { kind: MENU_ACTION.CLOSE } }],
 ];
 
@@ -223,6 +225,46 @@ function buildMenu(context: MenuContext, action: MenuAction): MenuView {
   const { store, botId, ownerId, now, policy } = context;
 
   switch (action.kind) {
+    case "ai": {
+      const ai = context.store.ai;
+      const settings = ai.read(context.botId);
+      const { status } = ai;
+      if (action.mode && action.route) {
+        settings[action.mode] = action.route;
+      }
+      if (action.mode && action.model && status.models.includes(action.model)) {
+        settings.models[action.mode] = action.model;
+      }
+      if (action.percent) {
+        settings.percent = action.percent;
+      }
+      ai.save(context.botId, settings);
+      const buttons: MenuView["buttons"] = [];
+      const lines = [`🧠 AI · OpenRouter ${status.cloud}`, `Vision ${status.vision} · STT ${status.stt}`, `Локальная модель ${status.localModel}`];
+      for (const mode of modes) {
+        const name = settings.models[mode] ?? status.defaults[mode] ?? model;
+        const usage = ai.stats(context.now, mode).month;
+        lines.push(`${mode} · ${settings[mode]} · ${name} · $${usage.billed / unit}`);
+        buttons.push(routes.map((route) => ({ label: `${mode} ${route}${settings[mode] === route ? " ✓" : ""}`, action: { kind: "ai", mode, route } })));
+        if (status.models.length > 1) {
+          buttons.push(status.models.map((item) => ({ label: `${mode} ${item}`, action: { kind: "ai", mode, model: item } })));
+        }
+      }
+      const { day, month } = ai.stats(context.now);
+      const scale = settings.percent / 100 / unit;
+      lines.push(
+        `UTC · запрос до $${limits.request * scale}`,
+        `День $${day.billed / unit} / ${limits.day * scale}`,
+        `Месяц $${month.billed / unit} / ${limits.month * scale}`,
+        `Резерв $${(month.held - month.billed) / unit}`,
+        `Запросов ${month.calls} · медиа ${month.media} · переходов ${month.switches}`,
+      );
+      buttons.push(
+        ([25, 50, 100] as const).map((percent) => ({ label: `Лимит ${percent}%`, action: { kind: "ai", percent } })),
+        BACK,
+      );
+      return { refreshAI: true, text: lines.join("\n"), buttons };
+    }
     case MENU_ACTION.VIEW:
       return renderPage(context, action);
     case MENU_ACTION.CLOSE:
@@ -292,6 +334,7 @@ function respondMenu(context: MenuContext, menu: MenuView, actions: InlineAction
     ownerId,
     ...(messageId ? { messageId } : {}),
     ...(choices.length ? { token } : {}),
+    ...(menu.refreshAI ? { refreshAI: true } : {}),
     text: menu.text,
     keyboard: { inline_keyboard: keyboard },
   });
