@@ -12,5 +12,5 @@ export const DEFAULT_POLICY: AdminPolicy = {
   reactionsEnabled: DEFAULT_REACTIONS_ENABLED,
   reactionProbability: DEFAULT_REACTION_PROBABILITY,
   maxInteractions: MAX_INTERACTIONS,
-  tools: { tavily: false, wikipedia: false, deepl: false },
+  tools: { web_search: false, read_page: false, deepl: false },
 };

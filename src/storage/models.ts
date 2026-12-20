@@ -73,7 +73,7 @@ export const outboxInput = zod.object({
 export type Outbox = zod.infer<typeof outboxInput>;
 export const outboxRow = outboxInput.extend({ destination: parsedJson.pipe(outboxInput.shape.destination) });
 
-const toolPolicy = zod.strictObject({ [TOOL.TAVILY]: zod.boolean(), [TOOL.WIKIPEDIA]: zod.boolean(), [TOOL.DEEPL]: zod.boolean() });
+const toolPolicy = zod.strictObject({ [TOOL.SEARCH]: zod.boolean(), [TOOL.READER]: zod.boolean(), [TOOL.DEEPL]: zod.boolean() });
 export const settingsInput = zod.object({ conversation_id: id, allow_auto: zod.boolean(), tool_policy: toolPolicy, owner_pause: zod.boolean(), style: json, retention: json });
 export type Settings = zod.infer<typeof settingsInput>;
 export const settingsRow = settingsInput.extend({ allow_auto: bool, owner_pause: bool, tool_policy: jsonObjectText.pipe(toolPolicy), style: jsonText, retention: jsonText });

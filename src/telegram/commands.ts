@@ -37,6 +37,7 @@ export { type AdminPolicy, DEFAULT_POLICY } from "../preferences.ts";
 
 import { modeSchema, routes } from "../storage/ai.ts";
 export const menuAction = zod.discriminatedUnion("kind", [
+  zod.strictObject({ kind: zod.literal("access"), name: zod.enum(TOOL), local: zod.boolean(), enabled: zod.boolean() }),
   zod.object({
     kind: zod.literal("ai"),
     mode: modeSchema.optional(),
@@ -61,12 +62,13 @@ export const menuAction = zod.discriminatedUnion("kind", [
 export type MenuAction = zod.infer<typeof menuAction>;
 export type PageAction = Extract<MenuAction, { kind: typeof MENU_ACTION.VIEW }>;
 
-export type MenuView = { refreshAI?: boolean; text: string; buttons: { label: string; action: MenuAction }[][] };
+export type MenuView = { refreshTools?: boolean; refreshAI?: boolean; text: string; buttons: { label: string; action: MenuAction }[][] };
 export type AdminEvent =
   | { kind: typeof EVENT.COMMAND; ownerId: string; messageId: string; command: CommandName; audio?: AudioInput }
   | { kind: typeof EVENT.AUDIO; ownerId: string; audio: AudioInput }
   | { kind: typeof EVENT.ORDINARY_CALLBACK; ownerId: string; callbackId: string; chatId: string; messageId: string; data: string; authorized: boolean };
 export type AdminResponse = {
+  refreshTools?: boolean;
   refreshAI?: boolean;
   kind: typeof RESPONSE.ADMIN_SEND | typeof RESPONSE.ADMIN_EDIT;
   ownerId: string;

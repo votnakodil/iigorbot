@@ -30,6 +30,8 @@
   "dependencies": {
     "abort-controller": "3.0.0",
     "grammy": "1.48.0",
+    "htmlparser2": "10.0.0",
+    "ipaddr.js": "2.2.0",
     "zod": "4.6.7"
   }
 }

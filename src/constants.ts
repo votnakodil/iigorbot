@@ -44,7 +44,7 @@ export const EVENT = {
 } as const;
 
 export const RESPONSE = { ANSWER: "answer", CALLBACK: "callback", ADMIN_SEND: "admin_send", ADMIN_EDIT: "admin_edit" } as const;
-export const TOOL = { TAVILY: "tavily", WIKIPEDIA: "wikipedia", DEEPL: "deepl" } as const;
+export const TOOL = { SEARCH: "web_search", READER: "read_page", DEEPL: "deepl" } as const;
 
 export const MAX_GROUP_SIZE = 32;
 export const MAX_REPLY_PARTS = 5;

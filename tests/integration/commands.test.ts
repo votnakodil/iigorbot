@@ -420,20 +420,21 @@ test("admin transport uses ordinary chat id and keyboard, edit not modified is s
 });
 
 test("tool permissions cannot override global disable or silently grant Business access", () => {
-  policy = { ...DEFAULT_POLICY, tools: { tavily: true, wikipedia: false, deepl: false } };
+  policy = { ...DEFAULT_POLICY, tools: { web_search: true, read_page: false, deepl: false } };
   commit([connection(), incoming("denied")]);
   runCommand("/settings");
   click("👥 Business-диалоги");
   click("⛔ Guest");
   click("Инструменты");
-  click("wikipedia: недоступен");
-  expect(menu?.keyboard.inline_keyboard.flat().some((button) => button.text === "wikipedia: недоступен")).toBe(true);
-  click("tavily: вкл");
+  click("read_page: недоступен");
+  expect(menu?.keyboard.inline_keyboard.flat().some((button) => button.text === "read_page: недоступен")).toBe(true);
+  click("web_search: выкл");
+  click("web_search: вкл");
   const conversation = storage.getConversation(business);
   if (!conversation) {
     throw new Error("missing business");
   }
-  expect(storage.getSettings(conversation.id)?.tool_policy.tavily).toBe(false);
+  expect(storage.getSettings(conversation.id)?.tool_policy.web_search).toBe(false);
   commit([incoming("still denied")]);
   expect(storage.history(conversation.id)).toEqual([]);
   runCommand("/settings");
@@ -557,7 +558,7 @@ test("v3 migration preserves existing conversation, settings and cursor", () => 
 
   const upgraded = Storage.open(oldPath);
   try {
-    expect(upgraded.diagnostics().schemaVersion).toBe(9);
+    expect(upgraded.diagnostics().schemaVersion).toBe(10);
     expect(upgraded.getConversation(ordinary)?.id).toBe("existing");
     expect(upgraded.getSettings("existing")?.allow_auto).toBe(true);
     expect(upgraded.getCursor("42")?.last_committed_offset).toBe("13");
@@ -738,26 +739,27 @@ test("closing settings invalidates the previous keyboard and replaying the comma
 });
 
 test("changing Inline tools keeps the Ordinary tool policy independent", () => {
-  policy = { ...DEFAULT_POLICY, tools: { ...DEFAULT_POLICY.tools, tavily: true } };
+  policy = { ...DEFAULT_POLICY, tools: { ...DEFAULT_POLICY.tools, web_search: true } };
   runCommand("/settings");
 
   click("🛠 Инструменты");
   click("Inline");
-  click("tavily: вкл");
+  click("web_search: выкл");
+  click("web_search: вкл");
 
   const inline = storage.getConversation({ ...ordinary, mode: "inline" });
   if (!inline) {
     throw new Error("Missing Inline conversation");
   }
 
-  expect(storage.getSettings(inline.id)?.tool_policy.tavily).toBe(false);
+  expect(storage.getSettings(inline.id)?.tool_policy.web_search).toBe(false);
   expect(storage.getSettings(chat().id)).toBeUndefined();
 
   runCommand("/settings");
   click("🛠 Инструменты");
   click("Обычный бот");
 
-  expect(data("tavily: вкл")).toBeTruthy();
+  expect(data("web_search: вкл")).toBeTruthy();
 });
 
 test("Business pagination shows each owned dialogue once and restores the first page", () => {
@@ -827,4 +829,14 @@ test("AI controls bind to owner and survive restart", () => {
   click("Лимит 50%");
   restart();
   expect(storage.ai.read("42")).toMatchObject({ ordinary: "LOCAL", business: "CLOUD", inline: "AUTO", percent: 50 });
+});
+test("owner can change global and local tool access across restart", () => {
+  runCommand("/settings");
+  click("🛠 Инструменты");
+  commit([callback(data("🔎 LOCAL ×"), menuId, peer)]);
+  expect(storage.ai.read("42").access).toBeUndefined();
+  click("🔎 LOCAL ×");
+  click("🌐 Страницы ✓");
+  restart();
+  expect(storage.ai.read("42").access).toEqual({ "web_search.local": true, read_page: false });
 });

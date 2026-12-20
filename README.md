@@ -23,7 +23,7 @@ A personal Telegram assistant with cloud and local inference.
 - 💬 **Natural conversations** — personal style, message grouping and natural replies.
 - ❤️ **Smart reactions** — contextual emoji reactions with adjustable frequency.
 - 👁️ **Multimodal AI** — image understanding and voice transcription.
-- 🌐 **External tools** — web search, Wikipedia and DeepL translation.
+- 🌐 **External tools** — keyless search, public page reading and DeepL translation.
 - 🧠 **Memory** — up to ten completed exchanges in Ordinary and Business chats. Inline requests are independent.
 - 🎛️ **Personal control** — interactive settings, manual takeover and memory management.
 - 🔒 **Privacy** — choose LOCAL to keep generation on your server.
@@ -41,7 +41,7 @@ A modular TypeScript monolith with dedicated local AI and speech recognition ser
 | `llm` | Provider routing, context, media and structured decisions |
 | `storage` | SQLite, memory, settings, jobs, outbox and migrations |
 | `media` | Image processing and speech recognition |
-| `tools` | Tavily, Wikipedia and DeepL integration |
+| `llm/tools` | SearXNG, Web Reader and DeepL integration |
 | `config` | Typed application configuration |
 
 ## Conversation Engine
@@ -77,7 +77,7 @@ The default reaction probability is 70% of suitable messages in supported modes.
 | Storage | SQLite · WAL |
 | AI inference | OpenRouter · DeepSeek / llama.cpp · Qwen3.5-4B |
 | Speech recognition | GigaAM v3 + Whisper small |
-| External tools | Tavily · Wikipedia · DeepL |
+| External tools | SearXNG · Reader · DeepL |
 | Validation | Zod |
 | HTTP | Native Fetch API |
 | Package manager | pnpm |
@@ -151,9 +151,17 @@ iigorbot/
 └── README.md
 ```
 
+### External tools
+
+DeepSeek and Qwen choose an action in the normal structured response. Each turn allows one tool. After search or page reading, the model receives bounded excerpts and produces a final answer. The application adds source links. Web data may be incomplete or stale.
+
+Self-hosted SearXNG needs no search key and forwards query terms to external engines. The reader accepts public HTTP(S) pages without JavaScript, compression or authentication. DeepL receives selected text when a server key is configured. Otherwise the model handles translation. Cloud processing of free search results consumes tokens.
+
+The Tools menu separates chat permissions from LOCAL access. Only ordinary cloud conversations allow external tools by default. Review saved permissions after migration. Business, Inline and local inference require explicit access.
+
 ## Roadmap
 
-14/27 (51.85%)
+15/27 (55.56%)
 
 ### 01 · Foundation
 
@@ -177,7 +185,7 @@ iigorbot/
 - [x] Persona, communication style and structured decisions · OpenRouter + fallback (03.2.1)
 - [x] Conversation context and memory isolation
 - [x] Local image understanding and voice transcription with GigaAM and Whisper
-- [ ] Tavily, Wikipedia and DeepL integration
+- [x] SearXNG, Web Reader and optional DeepL adapter (live key pending)
 - [ ] Response quality, Russian STT, vision and resource limits
 
 ### 04 · Testing

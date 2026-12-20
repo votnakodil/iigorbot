@@ -177,7 +177,25 @@ function renderPage(context: MenuContext, action: PageAction): MenuView {
         BACK,
       ];
 
-      return { text: MENU_TITLE.TOOLS, buttons };
+      const { ai } = store;
+      const access = ai.read(botId).access;
+      const lines = [MENU_TITLE.TOOLS, "Внешним сервисам передаются запросы даже при локальной генерации. Разрешения по диалогам действуют дополнительно."];
+      const labels = { web_search: "🔎 Поиск", read_page: "🌐 Страницы", deepl: "🌍 DeepL" };
+      for (const name of TOOL_NAMES) {
+        const enabled = access?.[name] !== false;
+        const local = access?.[`${name}.local`] === true;
+        const info = ai.toolStats(botId, name);
+        const last = info?.success ? new Date(Number(info.success)).toISOString() : "нет";
+        lines.push(`${labels[name]} · ${policy.tools[name] ? `вызовов ${info?.calls}` : "отключено"} · успех ${last} · ошибка ${info?.error ?? "нет"}`);
+        if (name === "deepl") {
+          lines.push(ai.status.deepl ? `Символов ${info?.chars}` : "Ключ не подключён · перевод через AI");
+        }
+        buttons.splice(buttons.length - 1, 0, [
+          { label: labels[name] + (enabled ? " ✓" : " ×"), action: { kind: "access", name, local: false, enabled: !enabled } },
+          { label: `${labels[name].split(" ")[0]} LOCAL ${local ? "✓" : "×"}`, action: { kind: "access", name, local: true, enabled: !local } },
+        ]);
+      }
+      return { refreshTools: true, text: lines.join("\n"), buttons };
     }
   }
 
@@ -225,6 +243,13 @@ function buildMenu(context: MenuContext, action: MenuAction): MenuView {
   const { store, botId, ownerId, now, policy } = context;
 
   switch (action.kind) {
+    case "access": {
+      const ai = store.ai;
+      const settings = ai.read(botId);
+      settings.access = { ...settings.access, [action.name + (action.local ? ".local" : "")]: action.enabled };
+      ai.save(botId, settings);
+      return renderPage(context, { kind: MENU_ACTION.VIEW, page: PAGE.TOOLS });
+    }
     case "ai": {
       const ai = context.store.ai;
       const settings = ai.read(context.botId);
@@ -334,6 +359,7 @@ function respondMenu(context: MenuContext, menu: MenuView, actions: InlineAction
     ownerId,
     ...(messageId ? { messageId } : {}),
     ...(choices.length ? { token } : {}),
+    ...(menu.refreshTools && { refreshTools: true }),
     ...(menu.refreshAI ? { refreshAI: true } : {}),
     text: menu.text,
     keyboard: { inline_keyboard: keyboard },

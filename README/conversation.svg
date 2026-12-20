@@ -82,13 +82,13 @@
 
   <rect x="546" y="101" width="162" height="56" rx="11" class="purple"/>
   <text x="627" y="124" class="title">05 · AI Router</text>
-  <text x="627" y="142" class="subtitle">Text · Vision · Tools</text>
+  <text x="627" y="142" class="subtitle">Vision · Search · Web</text>
 
   <!-- 06 · Decision -->
 
   <rect x="368" y="101" width="162" height="56" rx="11" class="neutral"/>
   <text x="449" y="124" class="title">06 · Decision</text>
-  <text x="449" y="142" class="subtitle">Rights · Generation</text>
+  <text x="449" y="142" class="subtitle">Tools · Permissions</text>
 
   <!-- 07 · Delivery -->
 

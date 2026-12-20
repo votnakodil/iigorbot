@@ -29,6 +29,26 @@ function crash(boundary: string) {
 }
 
 crash("reserved");
+if (point.startsWith("tool-")) {
+  const ai = storage.ai;
+  const id = ai.reserve(task, at, "text", "demo", 1);
+  if (!id) {
+    throw Error("missing reservation");
+  }
+  crash("tool-plan");
+  ai.settle(id, "demo", 5, 10, 1);
+  if (!ai.beginTool(task, point === "tool-search" ? "web_search" : "deepl")) {
+    throw Error("tool start");
+  }
+  crash("tool-start");
+  ai.endTool(task, "ok", 10);
+  crash("tool-search");
+  crash("tool-translated");
+  if (!ai.reserve(task, at, "text", "demo", 1, true)) {
+    throw Error("final reservation");
+  }
+  crash("tool-final");
+}
 const output = validateResult(task, { kind: "reply", texts: ["one", "two"] });
 crash("processed");
 

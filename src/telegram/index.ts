@@ -185,6 +185,9 @@ export class TelegramGateway {
       return;
     }
 
+    if (action.refreshTools && storage.ai.status.inspectTools) {
+      action.text += `\n${await storage.ai.status.inspectTools(signal)}`;
+    }
     if (action.refreshAI) {
       const status = storage.ai.status;
       const media = status.inspectMedia?.(signal);

@@ -210,7 +210,7 @@ export function settingsStore(database: Database, conversations: Conversations, 
       conversation_id: conversation.id,
       allow_auto: conversation.mode !== CONVERSATION_MODE.BUSINESS || getPreferences(conversation.bot_id, ownerId).businessAll,
       owner_pause: false,
-      tool_policy: policy.tools,
+      tool_policy: conversation.mode === "ordinary" ? policy.tools : { web_search: false, read_page: false, deepl: false },
       style: {},
       retention: {},
     };

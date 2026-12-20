@@ -3,7 +3,6 @@ import * as defaults from "../constants.ts";
 
 const trimmed = zod.string().trim();
 const nonEmpty = trimmed.min(1);
-const optionalKey = trimmed.transform((value) => value || undefined).optional();
 const enabled = zod.stringbool({ truthy: ["true"], falsy: ["false"], case: "sensitive" });
 const httpUrl = nonEmpty.pipe(zod.url({ protocol: /^https?$/ })).refine((value) => {
   const url = URL.parse(value);
@@ -36,11 +35,9 @@ const environmentVariables = zod.object({
   STT_MODEL_ID: nonEmpty,
   STT_TIMEOUT_MS: serviceTimeout,
   STT_LANGUAGE: zod.enum(["auto", "ru", "en"]).default("auto"),
-  TAVILY_ENABLED: enabled.default(false),
-  TAVILY_API_KEY: optionalKey,
-  WIKIPEDIA_ENABLED: enabled.default(false),
-  DEEPL_ENABLED: enabled.default(false),
-  DEEPL_API_KEY: optionalKey,
+  SEARCH_ENABLED: enabled.default(true),
+  READER_ENABLED: enabled.default(true),
+  DEEPL_ENABLED: enabled.default(true),
   CONVERSATION_MAX_INTERACTIONS: integer(1, defaults.MAX_INTERACTIONS).default(defaults.MAX_INTERACTIONS),
   CONVERSATION_MANUAL_PAUSE_MS: integer(defaults.SECOND_MS, defaults.DAY_MS).default(defaults.DEFAULT_MANUAL_PAUSE_MS),
   CONVERSATION_MERGE_WINDOW_MS: integer(1, defaults.MINUTE_MS).default(defaults.MERGE_DEFAULTS.mergeWindowMs),
@@ -51,10 +48,7 @@ const environmentVariables = zod.object({
   CONVERSATION_MAX_HEAVY_OPERATIONS: integer(1, 32).default(1),
 });
 
-const environmentSchema = environmentVariables
-  .refine((env) => !env.TAVILY_ENABLED || !!env.TAVILY_API_KEY, { path: ["TAVILY_API_KEY"] })
-  .refine((env) => !env.DEEPL_ENABLED || !!env.DEEPL_API_KEY, { path: ["DEEPL_API_KEY"] })
-  .refine((env) => env.CONVERSATION_MERGE_MAX_WAIT_MS >= env.CONVERSATION_MERGE_WINDOW_MS, { path: ["CONVERSATION_MERGE_MAX_WAIT_MS"] });
+const environmentSchema = environmentVariables.refine((env) => env.CONVERSATION_MERGE_MAX_WAIT_MS >= env.CONVERSATION_MERGE_WINDOW_MS, { path: ["CONVERSATION_MERGE_MAX_WAIT_MS"] });
 
 function toAppConfig(env: zod.infer<typeof environmentVariables>) {
   return {
@@ -63,7 +57,7 @@ function toAppConfig(env: zod.infer<typeof environmentVariables>) {
     storage: { sqlitePath: env.SQLITE_PATH },
     ai: { apiUrl: env.AI_API_URL, modelId: env.AI_MODEL_ID, contextTokens: env.AI_CONTEXT_TOKENS, timeoutMs: env.AI_TIMEOUT_MS },
     stt: { apiUrl: env.STT_API_URL, modelId: env.STT_MODEL_ID, timeoutMs: env.STT_TIMEOUT_MS, language: env.STT_LANGUAGE },
-    tools: { tavily: { enabled: env.TAVILY_ENABLED, apiKey: env.TAVILY_API_KEY }, wikipedia: { enabled: env.WIKIPEDIA_ENABLED }, deepl: { enabled: env.DEEPL_ENABLED, apiKey: env.DEEPL_API_KEY } },
+    tools: { web_search: { enabled: env.SEARCH_ENABLED }, read_page: { enabled: env.READER_ENABLED }, deepl: { enabled: env.DEEPL_ENABLED } },
     conversation: {
       maxInteractions: env.CONVERSATION_MAX_INTERACTIONS,
       manualPauseMs: env.CONVERSATION_MANUAL_PAUSE_MS,

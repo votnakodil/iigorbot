@@ -17,6 +17,7 @@ const settings = z.object({
   business: route,
   inline: route,
   percent: z.union([z.literal(25), z.literal(50), z.literal(100)]).default(100),
+  access: z.record(z.string(), z.boolean()).optional(),
   models: z.record(z.string(), z.string()).default({}),
 });
 export type Settings = z.infer<typeof settings>;
@@ -76,7 +77,7 @@ export function aiStore(db: Database) {
     };
     return { day: sums(day), month: sums(month) };
   }
-  function reserve(task: Task, now: number, media: string, name: string, upper: number) {
+  function reserve(task: Task, now: number, media: string, name: string, upper: number, final = false) {
     return atomic(db, () => {
       const bot = task.conversation.bot_id;
       const ratio = read(bot).percent / 100;
@@ -85,10 +86,11 @@ export function aiStore(db: Database) {
       if (upper > amount || day.held + amount > limits.day * ratio || month.held + amount > limits.month * ratio) {
         return undefined;
       }
-      if (get(db, "SELECT cloud_started FROM jobs WHERE id=?", task.id)?.cloud_started) {
+      const job = get(db, "SELECT cloud_started,final_started,tool_status FROM jobs WHERE id=?", task.id);
+      if (final ? !job?.cloud_started || job.final_started || !job.tool_status || job.tool_status === "pending" : job?.cloud_started) {
         return undefined;
       }
-      run(db, "UPDATE jobs SET cloud_started=1 WHERE id=?", task.id);
+      run(db, final ? "UPDATE jobs SET final_started=1 WHERE id=?" : "UPDATE jobs SET cloud_started=1 WHERE id=?", task.id);
       return Number(run(db, "INSERT INTO ai_usage(bot,started,mode,media,model,reserved) VALUES(?,?,?,?,?,?)", bot, now, task.conversation.mode, media, name, amount).lastInsertRowid);
     });
   }
@@ -120,11 +122,52 @@ SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM jobs WHERE id=?) AND NOT EXISTS(SE
       now - 900000,
     );
   }
+  function canUse(task: Task, name: string, local: boolean) {
+    const c = task.conversation;
+    const settings = read(c.bot_id);
+    const access = settings.access;
+    if (access?.[name] === false || (local && !access?.[`${name}.local`]) || (!local && (settings[c.mode] === "LOCAL" || localOnly(task)))) {
+      return false;
+    }
+    const row = get(db, "SELECT tool_policy FROM chat_settings WHERE conversation_id=?", c.id);
+    return row ? JSON.parse(String(row.tool_policy))[name] === true : c.mode === "ordinary";
+  }
+  function beginTool(task: Task, name: string) {
+    return (
+      run(
+        db,
+        "UPDATE jobs SET tool=?,tool_status='pending',tool_time=? WHERE id=? AND generation=? AND attempt=? AND status='running' AND tool IS NULL",
+        name,
+        Date.now(),
+        task.id,
+        task.conversation.generation,
+        task.attempt,
+      ).changes === 1
+    );
+  }
+  function endTool(task: Task, state: string, chars = 0) {
+    run(db, "UPDATE jobs SET tool_status=?, tool_chars=? WHERE id=? AND tool_status='pending'", state, chars, task.id);
+  }
+  function toolStats(bot: string, name: string) {
+    return get(
+      db,
+      `SELECT count(*) calls,coalesce(sum(tool_chars),0) chars,max(CASE WHEN tool_status='ok' THEN tool_time END) success,
+ (SELECT j.tool_status FROM jobs j JOIN conversations c ON c.id=j.conversation_id WHERE c.bot_id=? AND j.tool=? AND j.tool_status<>'ok' ORDER BY j.tool_time DESC LIMIT 1) error
+ FROM jobs JOIN conversations ON conversations.id=jobs.conversation_id WHERE conversations.bot_id=? AND tool=?`,
+      bot,
+      name,
+      bot,
+      name,
+    );
+  }
   const status = {
+    deepl: false,
+    quota: "",
     cloud: "нет данных",
     localModel: "Qwen3.5-4B",
 
     balance: "нет данных",
+    inspectTools: undefined as undefined | ((signal: AbortSignal) => Promise<string>),
     inspectMedia: undefined as undefined | ((signal: AbortSignal) => Promise<string>),
     refresh: undefined as undefined | ((signal: AbortSignal) => Promise<number>),
     models: [model],
@@ -146,7 +189,7 @@ SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM jobs WHERE id=?) AND NOT EXISTS(SE
       task.attempt,
     );
   }
-  function history(task: Task, cloud: boolean) {
+  function history(task: Task, cloud: boolean, onlySources = false) {
     const c = task.conversation;
     if (c.mode === "inline") {
       return [];
@@ -154,13 +197,13 @@ SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM jobs WHERE id=?) AND NOT EXISTS(SE
     const rows = all(
       db,
       `WITH latest AS MATERIALIZED (
- SELECT j.id,j.conversation_id,j.speech,j.created_at,j.rowid AS seq FROM jobs j
+ SELECT j.id,j.conversation_id,j.speech,j.tool,j.tool_status,j.created_at,j.rowid AS seq FROM jobs j
  WHERE j.conversation_id=? AND j.generation=? AND j.id<>? AND j.leader_id IS NULL AND j.status='sent' AND j.outcome='reply' AND j.memory_route IS NOT NULL
  AND (?=0 OR j.memory_route='cloud')
  AND EXISTS(SELECT 1 FROM conversations c WHERE c.id=j.conversation_id AND c.generation=j.generation AND c.bot_id=? AND c.mode=? AND c.connection_id=? AND c.scope_id=?)
  AND EXISTS(SELECT 1 FROM outbox o WHERE o.job_id=j.id AND o.state='sent' AND json_extract(o.destination,'$.reactionTo') IS NULL)
  ORDER BY j.created_at DESC,j.rowid DESC LIMIT 10)
- SELECT l.id,l.speech,m.role,m.content,m.media FROM latest l CROSS JOIN messages m INDEXED BY messages_turns ON m.conversation_id=l.conversation_id AND m.turn_id=l.id
+ SELECT l.id,l.speech,l.tool,l.tool_status,m.role,m.content,m.media FROM latest l CROSS JOIN messages m INDEXED BY messages_turns ON m.conversation_id=l.conversation_id AND m.turn_id=l.id
  WHERE m.role IN ('user','assistant') ORDER BY l.created_at,l.seq,CASE WHEN EXISTS(SELECT 1 FROM messages a WHERE a.conversation_id=m.conversation_id AND a.turn_id=m.turn_id AND json_extract(a.media,'$.album') IS NOT NULL) THEN CAST(m.source_message_id AS INTEGER) END,m.id`,
       c.id,
       c.generation,
@@ -173,6 +216,9 @@ SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM jobs WHERE id=?) AND NOT EXISTS(SE
     );
     const turns = new Map<string, { inputs: string[]; answers: string[] }>();
     for (const row of rows) {
+      if (onlySources && (row.tool_status !== "ok" || !["web_search", "read_page"].includes(String(row.tool)))) {
+        continue;
+      }
       const key = String(row.id);
       const turn = turns.get(key) ?? { inputs: [], answers: [] };
       turns.set(key, turn);
@@ -264,6 +310,6 @@ SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM jobs WHERE id=?) AND NOT EXISTS(SE
     const item = attachment.parse(JSON.parse(String(only.media)));
     return item.kind === "photo" ? item : undefined;
   }
-  return { localOnly, referencedMedia, history, remember, read, save, stats, reserve, settle, fallback, notify, status };
+  return { canUse, beginTool, endTool, toolStats, localOnly, referencedMedia, history, remember, read, save, stats, reserve, settle, fallback, notify, status };
 }
 export type AIStore = ReturnType<typeof aiStore>;

@@ -66,7 +66,7 @@ export async function runApplication(options: ApplicationOptions = {}) {
           reactionsEnabled: conversation.reactionsEnabled,
           reactionProbability: conversation.reactionProbability,
           maxInteractions: conversation.maxInteractions,
-          tools: { tavily: tools.tavily.enabled, wikipedia: tools.wikipedia.enabled, deepl: tools.deepl.enabled },
+          tools: { web_search: tools.web_search.enabled, read_page: tools.read_page.enabled, deepl: tools.deepl.enabled },
         },
         log,
       });

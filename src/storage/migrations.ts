@@ -239,6 +239,17 @@ CREATE INDEX memory_recent ON jobs(conversation_id,generation,created_at)
 `,
   },
   { version: 9, sql: "ALTER TABLE jobs ADD COLUMN cloud_started INTEGER NOT NULL DEFAULT 0 CHECK(cloud_started IN (0,1));" },
+  {
+    version: 10,
+    sql: `
+ UPDATE chat_settings SET tool_policy='{"web_search":false,"read_page":false,"deepl":false}' WHERE json_type(tool_policy,'$.tavily') IS NOT NULL;
+ ALTER TABLE jobs ADD COLUMN tool TEXT;
+ ALTER TABLE jobs ADD COLUMN tool_status TEXT;
+ ALTER TABLE jobs ADD COLUMN tool_time INTEGER;
+ ALTER TABLE jobs ADD COLUMN tool_chars INTEGER NOT NULL DEFAULT 0;
+ ALTER TABLE jobs ADD COLUMN final_started INTEGER NOT NULL DEFAULT 0 CHECK(final_started IN (0,1));
+ `,
+  },
 ] satisfies readonly Migration[];
 
 export type Migration = { version: number; sql: string };

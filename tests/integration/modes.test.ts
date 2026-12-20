@@ -48,7 +48,7 @@ function identity(scope = "200", connection = "biz"): ConversationIdentity {
 
 function allow(scope = "200", connection = "biz") {
   const chat = storage.createConversation(identity(scope, connection), now);
-  storage.saveSettings({ conversation_id: chat.id, allow_auto: true, owner_pause: false, style: {}, retention: {}, tool_policy: { tavily: false, wikipedia: false, deepl: false } });
+  storage.saveSettings({ conversation_id: chat.id, allow_auto: true, owner_pause: false, style: {}, retention: {}, tool_policy: { web_search: false, read_page: false, deepl: false } });
   return chat.id;
 }
 
