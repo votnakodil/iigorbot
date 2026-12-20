@@ -8,7 +8,7 @@
 [![SQLite](https://img.shields.io/badge/SQLite-WAL-003B57?style=flat&logo=sqlite&logoColor=white)](https://sqlite.org/)
 [![llama.cpp](https://img.shields.io/badge/llama.cpp-GGUF-6554C0?style=flat)](https://github.com/ggml-org/llama.cpp)
 [![Qwen](https://img.shields.io/badge/Qwen3.5-4B-615CED?style=flat)](https://huggingface.co/Qwen/Qwen3.5-4B)
-[![Speaches](https://img.shields.io/badge/Speaches-STT-0F766E?style=flat)](https://speaches.ai/)
+[![GigaAM](https://img.shields.io/badge/GigaAM_v3-Whisper-0F766E?style=flat)](https://github.com/salute-developers/GigaAM)
 [![Zod](https://img.shields.io/badge/Zod-408AFF?style=flat&logo=zod&logoColor=white)](https://zod.dev/)
 [![pnpm](https://img.shields.io/badge/pnpm-F69220?style=flat&logo=pnpm&logoColor=white)](https://pnpm.io/)
 [![Biome](https://img.shields.io/badge/Biome-60A5FA?style=flat&logo=biome&logoColor=white)](https://biomejs.dev/)
@@ -76,7 +76,7 @@ The default reaction probability is 70% of suitable messages in supported modes.
 | Telegram | grammY · Long Polling |
 | Storage | SQLite · WAL |
 | AI inference | OpenRouter · DeepSeek / llama.cpp · Qwen3.5-4B |
-| Speech recognition | Speaches |
+| Speech recognition | GigaAM v3 + Whisper small |
 | External tools | Tavily · Wikipedia · DeepL |
 | Validation | Zod |
 | HTTP | Native Fetch API |
@@ -102,11 +102,19 @@ The default reaction probability is 70% of suitable messages in supported modes.
 | RAM limit | 4 GiB |
 | API | OpenAI-compatible |
 
-AUTO uses DeepSeek V4.1 Flash via OpenRouter (DekaLLM) and rebuilds the context for local Qwen on eligible failures. CLOUD and LOCAL select one route. Speaches transcribes voice, audio and video locally. Cloud requests can include transcripts and sampled frames.
+AUTO uses DeepSeek V4.1 Flash via OpenRouter (DekaLLM) and rebuilds the context for local Qwen on eligible failures. CLOUD and LOCAL select one route. The speech service transcribes voice, audio and video locally. Cloud requests can include transcripts and sampled frames.
 
 SQLite stores the delivery history. Only complete confirmed text replies count. Each Business connection and chat has separate history. Local and fallback turns stay out of cloud prompts. Reply directly to a recent photo or video to request its frames again. The local template and tokenizer reserve 256 output tokens. Image costs and cloud input are conservative estimates.
 
 A manual takeover or a recognized edit starts a new context. A normal farewell preserves memory. `/clear` removes conversation content and invalidates pending work. Delivery metadata, usage records and existing backups may survive. This is not secure disk erasure.
+
+### Media and generation
+
+`/transcribe` sends the recognized text in ordered parts through the outbox. `STT_LANGUAGE=auto` retains language detection. Use `ru` or `en` only for a known language. The local service uses GigaAM v3 for Russian and switches to Whisper small when Latin letters dominate the first transcript. Short utterances and mixed languages can be misclassified. Use `STT_MODEL_ID=iigorbot/gigaam-v3-whisper-small` for this service. The former model ID remains a compatibility alias.
+
+An explicit reply selects an attachment. A short follow-up with a visual cue may reuse one photo from the last two exchanges within five minutes. Video frames are samples. Missing material can limit the answer.
+
+`AI_TIMEOUT_MS` defaults to 300000 ms per provider. AUTO can use two consecutive deadlines. `PROCESSOR_TIMEOUT_MS` adds time for preparation. Set `AI_TIMEOUT_MS` explicitly when upgrading an older `.env`.
 
 ## Project Structure
 
@@ -145,6 +153,8 @@ iigorbot/
 
 ## Roadmap
 
+14/27 (51.85%)
+
 ### 01 · Foundation
 
 - [x] TypeScript project and Git initialization
@@ -165,8 +175,8 @@ iigorbot/
 
 - [x] Qwen3.5-4B integration through llama.cpp
 - [x] Persona, communication style and structured decisions · OpenRouter + fallback (03.2.1)
-- [ ] Conversation context and memory isolation
-- [ ] Local image understanding and voice transcription through Speaches
+- [x] Conversation context and memory isolation
+- [x] Local image understanding and voice transcription with GigaAM and Whisper
 - [ ] Tavily, Wikipedia and DeepL integration
 - [ ] Response quality, Russian STT, vision and resource limits
 

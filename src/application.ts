@@ -58,7 +58,7 @@ export async function runApplication(options: ApplicationOptions = {}) {
       const gateway = new TelegramGateway({
         storage,
         processors: options.processors ?? providers(config, storage.ai, environment),
-        processorTimeoutMs: conversation.processorTimeoutMs,
+        processorTimeoutMs: conversation.processorTimeoutMs + (options.processors ? 0 : 2 * config.ai.timeoutMs),
         maxHeavyOperations: conversation.maxHeavyOperations,
         transport: transportFactory(telegram.botToken),
         ownerId: telegram.ownerUserId,

@@ -1,0 +1,107 @@
+import { EventEmitter } from "node:events";
+import { afterEach, expect, test, vi } from "vitest";
+import { loadConfig } from "../../src/config/index.ts";
+import { mediaReader, planMedia } from "../../src/llm/media.ts";
+import { validEnvironment } from "../config-fixture.ts";
+
+const spawn = vi.hoisted(() => vi.fn());
+vi.mock("node:child_process", () => ({ spawn }));
+const limits = { audio: 300, video: 120, bytes: 20000000 };
+const config = loadConfig({ ...validEnvironment, STT_API_URL: "http://iigorbot-stt:8000/v1", STT_MODEL_ID: "iigorbot/gigaam-v3-whisper-small" });
+const sample = (format_name: string, duration: number) => ({
+  format: { format_name, duration },
+  streams: [...(format_name === "wav" ? [] : [{ codec_type: "video", width: 640, height: 480 }]), ...(format_name.endsWith("_pipe") ? [] : [{ codec_type: "audio" }])],
+});
+const request = vi.fn<typeof fetch>();
+function fixture(format: string, failure = "", speech = "Казань", language: "ru" | "en" | "auto" = "auto") {
+  const controller = new AbortController();
+  vi.stubGlobal("fetch", request);
+  request
+    .mockResolvedValueOnce(
+      Response.json({ ok: true, result: { file_path: failure === "path" ? "a/.." : "a/name", file_size: failure === "size" ? 4 : 3 } }, { status: failure === "file" ? 500 : 200 }),
+    )
+    .mockResolvedValueOnce(new Response("abc", { status: failure === "download" ? 503 : 200 }))
+    .mockResolvedValueOnce(Response.json({ text: speech }, { status: failure === "stt" ? 503 : 200 }));
+  spawn.mockImplementation((executable: string, args: string[], options: { signal: AbortSignal }) => {
+    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), kill: vi.fn() });
+    queueMicrotask(() => {
+      if (failure === "cancel") {
+        controller.abort();
+        child.emit("error", new Error());
+        return;
+      }
+      const probe = executable.endsWith("probe");
+      const data = probe ? JSON.stringify(sample(format, 30)) : args.includes("wav") ? "wave" : "jpeg";
+      child.stdout.emit("data", Buffer.from(data));
+      child.emit("close", (failure === "probe" && probe) || (failure === "frames" && data === "jpeg") ? 1 : 0);
+    });
+    expect(options.signal).toBe(controller.signal);
+    expect(args).toContain("/proc/self/fd/3");
+    expect(args[args.indexOf("-protocol_whitelist") + 1]).toBe("file");
+    return child;
+  });
+  return mediaReader({ ...config, stt: { ...config.stt, language } }, limits, controller.signal);
+}
+afterEach(() => {
+  spawn.mockReset();
+  request.mockReset();
+  vi.unstubAllGlobals();
+});
+test.each([5, 15, 30, 60, 120, 180, 300])("allows audio duration %i", (duration) => {
+  expect(planMedia(sample("wav", duration), limits).kind).toBe("audio");
+});
+test.each([
+  sample("mov", 121),
+  sample("wav", 301),
+  sample("hls", 5),
+  { ...sample("mov", 10), streams: [{ codec_type: "video", width: 5000, height: 5000 }] },
+  { ...sample("wav", 10), streams: Array(9).fill({ codec_type: "audio" }) },
+])("rejects invalid media %#", (value) => {
+  expect(() => planMedia(value, limits)).toThrow();
+});
+test.each(["jpeg_pipe", "png_pipe", "webp_pipe"])("reencodes %s once", async (format) => {
+  const read = fixture(format);
+  const file = { file_id: "id", kind: "photo" } as const;
+  const result = await read(file);
+  expect(result.frames).toHaveLength(1);
+  expect(await read(file)).toBe(result);
+  expect(spawn).toHaveBeenCalledTimes(2);
+  expect(request).toHaveBeenCalledTimes(2);
+});
+test.each(["Казань", "Hello world"])("transcribes %s once", async (speech) => {
+  const read = fixture("wav", "", speech);
+  const file = { kind: "voice", file_id: "v" } as const;
+  expect((await read(file)).speech).toBe(speech);
+  expect((await read(file)).speech).toBe(speech);
+  expect(request).toHaveBeenCalledTimes(3);
+});
+test.each(["file", "download", "path", "size", "probe", "cancel", "stt", "empty"])("rejects %s", async (reason) => {
+  const read = fixture("wav", reason, reason === "empty" ? " " : "valid");
+  await expect(read({ kind: "audio", file_id: "voice" })).rejects.toThrow();
+});
+test.each(["frames", "stt", "none"])("keeps available video data on %s", async (failure) => {
+  const read = fixture("mov", failure);
+  const result = await read({ kind: "video_note", file_id: "v" });
+  expect(result.frames).toHaveLength(failure === "frames" ? 0 : 1);
+  expect(result.speech).toBe(failure === "stt" ? undefined : "Казань");
+  expect(!!result.missing).toBe(failure !== "none");
+});
+test("historical frames skip STT", async () => {
+  const read = fixture("mov");
+  await read({ kind: "video", file_id: "id" }, true);
+  expect(request).toHaveBeenCalledTimes(2);
+});
+test("rejects wrong file type", async () => {
+  const read = fixture("jpeg_pipe");
+  await expect(read({ kind: "video", file_id: "id" })).rejects.toThrow();
+});
+test.each(["ru", "en", "auto"] as const)("passes explicit STT language %s only on request", async (language) => {
+  const read = fixture("wav", "", "тест", language);
+  await read({ kind: "voice", file_id: "test" });
+  const body = request.mock.calls[2]?.[1]?.body;
+  if (!(body instanceof FormData)) {
+    throw new Error();
+  }
+  expect(body.get("model")).toBe("iigorbot/gigaam-v3-whisper-small");
+  expect(body.get("language")).toBe(language === "auto" ? null : language);
+});

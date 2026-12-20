@@ -85,6 +85,10 @@ export function aiStore(db: Database) {
       if (upper > amount || day.held + amount > limits.day * ratio || month.held + amount > limits.month * ratio) {
         return undefined;
       }
+      if (get(db, "SELECT cloud_started FROM jobs WHERE id=?", task.id)?.cloud_started) {
+        return undefined;
+      }
+      run(db, "UPDATE jobs SET cloud_started=1 WHERE id=?", task.id);
       return Number(run(db, "INSERT INTO ai_usage(bot,started,mode,media,model,reserved) VALUES(?,?,?,?,?,?)", bot, now, task.conversation.mode, media, name, amount).lastInsertRowid);
     });
   }
@@ -119,9 +123,9 @@ SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM jobs WHERE id=?) AND NOT EXISTS(SE
   const status = {
     cloud: "нет данных",
     localModel: "Qwen3.5-4B",
-    vision: "нет данных",
-    stt: "нет данных",
+
     balance: "нет данных",
+    inspectMedia: undefined as undefined | ((signal: AbortSignal) => Promise<string>),
     refresh: undefined as undefined | ((signal: AbortSignal) => Promise<number>),
     models: [model],
     defaults: {} as Record<string, string>,
@@ -157,7 +161,7 @@ SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM jobs WHERE id=?) AND NOT EXISTS(SE
  AND EXISTS(SELECT 1 FROM outbox o WHERE o.job_id=j.id AND o.state='sent' AND json_extract(o.destination,'$.reactionTo') IS NULL)
  ORDER BY j.created_at DESC,j.rowid DESC LIMIT 10)
  SELECT l.id,l.speech,m.role,m.content,m.media FROM latest l CROSS JOIN messages m INDEXED BY messages_turns ON m.conversation_id=l.conversation_id AND m.turn_id=l.id
- WHERE m.role IN ('user','assistant') ORDER BY l.created_at,l.seq,m.id`,
+ WHERE m.role IN ('user','assistant') ORDER BY l.created_at,l.seq,CASE WHEN EXISTS(SELECT 1 FROM messages a WHERE a.conversation_id=m.conversation_id AND a.turn_id=m.turn_id AND json_extract(a.media,'$.album') IS NOT NULL) THEN CAST(m.source_message_id AS INTEGER) END,m.id`,
       c.id,
       c.generation,
       task.id,
@@ -215,7 +219,50 @@ SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM jobs WHERE id=?) AND NOT EXISTS(SE
       c.id,
       task.id,
     );
-    return row?.media ? attachment.parse(JSON.parse(String(row.media))) : undefined;
+    if (row?.media) {
+      return attachment.parse(JSON.parse(String(row.media)));
+    }
+    if (task.type === "transcribe" || task.messages.length !== 1) {
+      return;
+    }
+    const question = task.messages[0]?.text.trim().toLowerCase() ?? "";
+    if (
+      !question.endsWith("?") ||
+      !["а ", "справа", "слева", "сверху", "внизу", "на фото", "на скриншоте", "on the ", "in the image"].some((cue) => (cue === "а " ? question.startsWith(cue) : question.includes(cue)))
+    ) {
+      return;
+    }
+    if (get(db, "SELECT 1 FROM messages WHERE conversation_id=? AND turn_id=? AND reply_target IS NOT NULL", c.id, task.id)) {
+      return;
+    }
+    const recent = all(
+      db,
+      `WITH latest AS (
+ SELECT id,memory_route,created_at FROM jobs WHERE conversation_id=? AND generation=? AND leader_id IS NULL AND status='sent' AND outcome='reply'
+ ORDER BY created_at DESC,rowid DESC LIMIT ?)
+ SELECT l.memory_route,l.created_at,m.media FROM latest l JOIN messages m ON m.turn_id=l.id AND m.conversation_id=?
+ WHERE m.role='user' AND EXISTS(SELECT 1 FROM conversations WHERE id=? AND generation=? AND bot_id=? AND connection_id=? AND scope_id=? AND mode=?)`,
+      c.id,
+      c.generation,
+      Math.min(limit, 2),
+      c.id,
+      c.id,
+      c.generation,
+      c.bot_id,
+      c.connection_id,
+      c.scope_id,
+      c.mode,
+    );
+    if (recent.some((r) => !r.memory_route || (cloud && r.memory_route !== "cloud"))) {
+      return;
+    }
+    const files = recent.filter((r) => r.media);
+    const only = files[0];
+    if (!only || files.length !== 1 || Date.now() - Number(only.created_at) > 300000) {
+      return;
+    }
+    const item = attachment.parse(JSON.parse(String(only.media)));
+    return item.kind === "photo" ? item : undefined;
   }
   return { localOnly, referencedMedia, history, remember, read, save, stats, reserve, settle, fallback, notify, status };
 }

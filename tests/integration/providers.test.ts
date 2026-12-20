@@ -326,3 +326,106 @@ test.each(["unavailable", "oversize", "cancel"])("stops before inference on %s",
   await expect(run(task, controller.signal)).rejects.toThrow();
   expect(calls).not.toContain("/v1/chat/completions");
 });
+
+function slowResponse(ms: number, name = model) {
+  return (_url: Parameters<typeof fetch>[0], init?: RequestInit) =>
+    new Promise<Response>((resolve, reject) => {
+      const timer = setTimeout(() => resolve(response(name)), ms);
+      init?.signal?.addEventListener(
+        "abort",
+        () => {
+          clearTimeout(timer);
+          reject(new Error("aborted"));
+        },
+        { once: true },
+      );
+    });
+}
+test.each([119, 121, 180, 299])("accepts %i second generations", async (seconds) => {
+  vi.useFakeTimers();
+  const { run } = setup();
+  request.mockImplementationOnce(slowResponse(seconds * 1000));
+  const result = run(task, signal);
+  await vi.advanceTimersByTimeAsync(seconds * 1000);
+  expect(await result).toEqual(reply);
+  expect(request).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(0);
+});
+test("cloud timeout leaves a full local deadline and holds the charge", async () => {
+  vi.useFakeTimers();
+  const { run, ai } = setup();
+  request.mockImplementationOnce(slowResponse(300001)).mockImplementationOnce(slowResponse(299000, "synthetic-ai-model"));
+  const result = run(task, signal);
+  await vi.advanceTimersByTimeAsync(299999);
+  expect(request).toHaveBeenCalledOnce();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(request).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(299000);
+  expect(await result).toEqual(reply);
+  expect(ai.stats(Date.now()).day.held).toBe(20000000000);
+  expect(vi.getTimerCount()).toBe(0);
+});
+test("immediate cancellation releases the deadline", async () => {
+  vi.useFakeTimers();
+  const controller = new AbortController();
+  const { run } = setup();
+  request.mockImplementationOnce(slowResponse(299000));
+  const result = expect(run(task, controller.signal)).rejects.toThrow();
+  controller.abort();
+  await result;
+  expect(vi.getTimerCount()).toBe(0);
+  expect(request).toHaveBeenCalledOnce();
+});
+test("partial album retains the caption without inventing a frame", async () => {
+  const parts = await prepare(
+    ["a", "b"].map((file_id, i) => ({ messageId: String(i), date: 1, text: file_id, media: { kind: "photo", file_id, album: "one" } })),
+    async (media) => {
+      if (media.file_id === "a") {
+        throw new Error();
+      }
+      return { kind: "image", frames: ["ok"] };
+    },
+  );
+  expect(parts).toHaveLength(3);
+  expect(JSON.stringify(parts)).toContain("attachment");
+});
+test.each([true, false])("health probes distinguish STT model residency %s without generation", async (loaded) => {
+  const { ai } = setup();
+  providers(loadConfig({ ...validEnvironment, AI_API_URL: "http://iigorbot-ai:8080", STT_API_URL: "http://iigorbot-stt:8000" }), ai, {});
+  request.mockResolvedValueOnce(Response.json({ modalities: { vision: true } })).mockResolvedValueOnce(Response.json({ models: loaded ? [validEnvironment.STT_MODEL_ID] : [] }));
+  const summary = await ai.status.inspectMedia?.(signal);
+  expect(summary).toContain(loaded ? "модель загружена" : "модель не загружена");
+  expect(await ai.status.inspectMedia?.(signal)).toBe(summary);
+  expect(request.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(["/props", "/api/ps"]);
+});
+test.each([true, false])("keeps captions when vision is missing or images exceed the window %s", async (vision) => {
+  const { run } = setup("LOCAL");
+  const read = vi.fn(async () => ({ kind: "image" as const, frames: Array(11).fill("data:image/jpeg;base64,AA==") }));
+  using reader = vi.spyOn(mediaModule, "mediaReader").mockReturnValue(read);
+  request.mockResolvedValueOnce(Response.json({ modalities: { vision } })).mockResolvedValueOnce(response("synthetic-ai-model"));
+  const input = { ...task, messages: [{ messageId: "4", date: 1, text: "caption", media: { kind: "photo" as const, file_id: "hidden" } }] };
+  expect(await run(input, signal)).toEqual(reply);
+  expect(reader).toHaveBeenCalledOnce();
+  const body = String(request.mock.calls.at(-1)?.[1]?.body);
+  expect(body).toContain("No images were supplied");
+  expect(body).toContain("caption");
+  expect(body).not.toContain("base64");
+});
+test("voice before photos preserves caption indices, frame order and speech", async () => {
+  const { run, ai } = setup();
+  using reader = vi
+    .spyOn(mediaModule, "mediaReader")
+    .mockReturnValue(async (item) => (item.kind === "voice" ? { kind: "audio", speech: "Аристотель", frames: [] } : { kind: "image", frames: ["data:image/jpeg;base64," + item.file_id] }));
+  using remember = vi.spyOn(ai, "remember");
+  request.mockResolvedValueOnce(response());
+  const input = { ...task, messages: (["voice", "photo", "photo"] as const).map((kind, i) => ({ messageId: String(i + 1), date: 1, text: "caption" + i, media: { kind, file_id: String(i) } })) };
+  expect(await run(input, signal)).toEqual(reply);
+  expect(reader).toHaveBeenCalledOnce();
+  const body = JSON.parse(String(request.mock.calls[0]?.[1]?.body));
+  const parts = body.messages.at(-1).content;
+  expect(parts.slice(0, 2)).toEqual(["1", "2"].map((id) => ({ type: "image_url", image_url: { url: "data:image/jpeg;base64," + id } })));
+  for (const i of [0, 1, 2]) {
+    expect(JSON.parse(parts[i + 2].text.split("\n")[0])).toMatchObject({ index: i + 1, text: "caption" + i, frames: i === 0 ? 0 : 1 });
+  }
+  expect(remember).toHaveBeenCalledWith(input, "cloud", ["Аристотель", null, null]);
+});

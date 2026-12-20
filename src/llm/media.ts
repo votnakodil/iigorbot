@@ -10,11 +10,13 @@ import type { Attachment } from "../interactions.ts";
 import { type Part, readBytes } from "./client.ts";
 
 export type MediaLimits = { bytes: number; audio: number; video: number };
-export type Prepared = { frames: string[]; speech?: string; kind: "audio" | "video" | "image" };
+export type Prepared = { frames: string[]; missing?: string; speech?: string; kind: "audio" | "video" | "image" };
 const file = z.object({ ok: z.literal(true), result: z.object({ file_path: z.string().regex(/^[a-zA-Z0-9_-]+\/[a-zA-Z0-9_.-]+$/), file_size: z.int().nonnegative().optional() }) });
 const metadata = z.object({
   format: z.object({ format_name: z.string(), duration: z.coerce.number().positive().optional() }),
-  streams: z.array(z.object({ codec_type: z.string(), width: z.int().optional(), height: z.int().optional(), disposition: z.object({ attached_pic: z.number() }).optional() })).max(8),
+  streams: z
+    .array(z.object({ codec_type: z.string(), width: z.int().positive().optional(), height: z.int().positive().optional(), disposition: z.object({ attached_pic: z.number() }).optional() }))
+    .max(8),
 });
 function invalid(): never {
   throw new Error("media unavailable");
@@ -75,6 +77,9 @@ async function transcribe(stt: AppConfig["stt"], data: Buffer, signal: AbortSign
   const body = new FormData();
   body.set("file", new Blob([new Uint8Array(data)], { type: "audio/wav" }), "audio.wav");
   body.set("model", stt.modelId);
+  if (stt.language !== "auto") {
+    body.set("language", stt.language);
+  }
   const response = await fetch(url, { method: "POST", body, redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(stt.timeoutMs)]) });
   if (!response.ok) {
     invalid();
@@ -90,7 +95,10 @@ export function planMedia(value: unknown, limits: MediaLimits) {
   if ((!video && !audio) || (!image && (!duration || duration > (video ? limits.video : limits.audio)))) {
     invalid();
   }
-  if (video && (!(video.width && video.height) || video.width * video.height > 16_000_000)) {
+  if (streams.some((s) => s.codec_type === "video" && (!(s.width && s.height) || s.width * s.height > 16_000_000))) {
+    invalid();
+  }
+  if (!image && !format.format_name.split(",").some((name) => formats.split(",").includes(name))) {
     invalid();
   }
   const count = video ? (image ? 1 : Math.min(4, Math.ceil(duration / 8))) : 0;
@@ -106,53 +114,102 @@ export async function decode(data: Buffer, stt: AppConfig["stt"], limits: MediaL
     const probe = await execute(handle.fd, true, ["-show_streams", "-show_format", "-of", "json"], signal, 131072);
     const { audio, times, kind, duration } = planMedia(JSON.parse(probe.toString()), limits);
     const frames: string[] = [];
+    let incomplete = false;
     for (const time of times) {
-      const jpg = await execute(
-        handle.fd,
-        false,
-        ["-ss", String(time), "-map", "0:V:0", "-frames:v", "1", "-vf", "scale=512:512:force_original_aspect_ratio=decrease", "-threads", "1", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"],
-        signal,
-        524288,
-      );
-      frames.push(`data:image/jpeg;base64,${jpg.toString("base64")}`);
+      try {
+        const jpg = await execute(
+          handle.fd,
+          false,
+          [
+            "-ss",
+            String(time),
+            "-map",
+            "0:V:0",
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=w=min(512\\,iw):h=min(512\\,ih):force_original_aspect_ratio=decrease",
+            "-map_metadata",
+            "-1",
+            "-threads",
+            "1",
+            "-f",
+            "image2pipe",
+            "-c:v",
+            "mjpeg",
+            "pipe:1",
+          ],
+          signal,
+          524288,
+        );
+        const frame = `data:image/jpeg;base64,${jpg.toString("base64")}`;
+        if (frames.at(-1) !== frame) {
+          frames.push(frame);
+        }
+      } catch {
+        signal.throwIfAborted();
+        incomplete = true;
+      }
     }
     if (!audio || framesOnly) {
-      return { frames, kind };
+      if (!frames.length) {
+        invalid();
+      }
+      return { frames, kind, ...(incomplete && { missing: "some frames" }) };
     }
-    const wav = await execute(handle.fd, false, ["-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", "pipe:1"], signal, Math.ceil(duration + 1) * 32000);
-    return { frames, kind, speech: await transcribe(stt, wav, signal) };
+    try {
+      const wav = await execute(handle.fd, false, ["-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", "pipe:1"], signal, Math.ceil(duration + 1) * 32000);
+      return { frames, kind, speech: await transcribe(stt, wav, signal), ...(incomplete && { missing: "frames" }) };
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!frames.length) {
+        throw error;
+      }
+      return { frames, kind, missing: incomplete ? "speech and some frames" : "speech" };
+    }
   } finally {
     await handle.close();
   }
 }
 export function mediaReader(config: AppConfig, limits: MediaLimits, signal: AbortSignal) {
-  const cache = new Map<string, Prepared>();
+  const cache = new Map<string, Promise<Prepared>>();
   let remaining = limits.bytes;
   return async (media: Attachment, framesOnly = false) => {
     const cached = cache.get(media.file_id);
     if (cached) {
       return cached;
     }
-    const data = await download(config.telegram.botToken, media, remaining, signal);
-    remaining -= data.length;
-    const value = await decode(data, config.stt, limits, signal, framesOnly);
-    if (
-      (media.kind === "photo" && value.kind !== "image") ||
-      (["voice", "audio"].includes(media.kind) && value.kind !== "audio") ||
-      (["video", "video_note"].includes(media.kind) && value.kind !== "video")
-    ) {
-      invalid();
-    }
-    cache.set(media.file_id, value);
-    return value;
+    const pending = (async () => {
+      const data = await download(config.telegram.botToken, media, remaining, AbortSignal.any([signal, AbortSignal.timeout(40000)]));
+      remaining -= data.length;
+      const value = await decode(data, config.stt, limits, signal, framesOnly);
+      if (
+        (media.kind === "photo" && value.kind !== "image") ||
+        (["voice", "audio"].includes(media.kind) && value.kind !== "audio") ||
+        (["video", "video_note"].includes(media.kind) && value.kind !== "video")
+      ) {
+        invalid();
+      }
+      return value;
+    })();
+    cache.set(media.file_id, pending);
+    return pending;
   };
 }
-export async function prepare(messages: InputMessage[], read: (media: Attachment) => Promise<Prepared>) {
+export async function prepare(messages: InputMessage[], read: (media: Attachment) => Promise<Prepared>, signal?: AbortSignal) {
   const parts: Part[] = [];
   const groups = new Map<string, number>();
   for (const [index, message] of messages.entries()) {
     const media = message.media;
-    const item = media ? await read(media) : undefined;
+    signal?.throwIfAborted();
+    let item: Prepared | undefined;
+    if (media) {
+      try {
+        item = await read(media);
+      } catch {
+        signal?.throwIfAborted();
+      }
+    }
     if (media?.album && !groups.has(media.album)) {
       groups.set(media.album, groups.size + 1);
     }
@@ -161,7 +218,15 @@ export async function prepare(messages: InputMessage[], read: (media: Attachment
     }
     parts.push({
       type: "text",
-      text: JSON.stringify({ index: index + 1, album: media?.album ? groups.get(media.album) : undefined, text: message.text, kind: item?.kind, speech: item?.speech, frames: item?.frames.length }),
+      text: JSON.stringify({
+        index: index + 1,
+        album: media?.album ? groups.get(media.album) : undefined,
+        text: message.text,
+        kind: item?.kind ?? media?.kind,
+        missing: media && !item ? "attachment" : item?.missing,
+        speech: item?.speech,
+        frames: item?.frames.length,
+      }),
     });
   }
   return parts;

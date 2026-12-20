@@ -238,6 +238,7 @@ CREATE INDEX memory_recent ON jobs(conversation_id,generation,created_at)
  WHERE leader_id IS NULL AND status='sent' AND outcome='reply' AND memory_route IS NOT NULL;
 `,
   },
+  { version: 9, sql: "ALTER TABLE jobs ADD COLUMN cloud_started INTEGER NOT NULL DEFAULT 0 CHECK(cloud_started IN (0,1));" },
 ] satisfies readonly Migration[];
 
 export type Migration = { version: number; sql: string };

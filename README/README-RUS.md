@@ -8,7 +8,7 @@
 [![SQLite](https://img.shields.io/badge/SQLite-WAL-003B57?style=flat&logo=sqlite&logoColor=white)](https://sqlite.org/)
 [![llama.cpp](https://img.shields.io/badge/llama.cpp-GGUF-6554C0?style=flat)](https://github.com/ggml-org/llama.cpp)
 [![Qwen](https://img.shields.io/badge/Qwen3.5-4B-615CED?style=flat)](https://huggingface.co/Qwen/Qwen3.5-4B)
-[![Speaches](https://img.shields.io/badge/Speaches-STT-0F766E?style=flat)](https://speaches.ai/)
+[![GigaAM](https://img.shields.io/badge/GigaAM_v3-Whisper-0F766E?style=flat)](https://github.com/salute-developers/GigaAM)
 [![Zod](https://img.shields.io/badge/Zod-408AFF?style=flat&logo=zod&logoColor=white)](https://zod.dev/)
 [![pnpm](https://img.shields.io/badge/pnpm-F69220?style=flat&logo=pnpm&logoColor=white)](https://pnpm.io/)
 [![Biome](https://img.shields.io/badge/Biome-60A5FA?style=flat&logo=biome&logoColor=white)](https://biomejs.dev/)
@@ -76,7 +76,7 @@
 | Telegram | grammY · Long Polling |
 | Хранилище | SQLite · WAL |
 | AI inference | OpenRouter · DeepSeek / llama.cpp · Qwen3.5-4B |
-| Распознавание речи | Speaches |
+| Распознавание речи | GigaAM v3 + Whisper small |
 | Инструменты | Tavily · Wikipedia · DeepL |
 | Валидация | Zod |
 | HTTP | Native Fetch API |
@@ -102,11 +102,19 @@
 | Лимит RAM | 4 ГиБ |
 | API | OpenAI-compatible |
 
-В AUTO основной моделью служит DeepSeek V4.1 Flash через OpenRouter (DekaLLM). При допустимом сбое бот заново собирает контекст для локальной Qwen. CLOUD и LOCAL фиксируют маршрут. Speaches локально распознаёт голос, аудио и звуковую дорожку видео. Облачный запрос может содержать расшифровку и выбранные кадры.
+В AUTO основной моделью служит DeepSeek V4.1 Flash через OpenRouter (DekaLLM). При допустимом сбое бот заново собирает контекст для локальной Qwen. CLOUD и LOCAL фиксируют маршрут. Сервис STT локально распознаёт голос, аудио и звуковую дорожку видео. Облачный запрос может содержать расшифровку и выбранные кадры.
 
 Бот восстанавливает историю из SQLite только для полностью подтверждённых текстовых ответов. Каждая пара Business-подключения и чата имеет собственную историю. В облако не попадают взаимодействия с локальной моделью, включая fallback. Для повторного просмотра ответьте на недавнее фото или видео через reply. Локальный расчёт использует шаблон и токенизатор модели с резервом 256 токенов на ответ. Для изображений и облачного ввода используется оценка с запасом.
 
 Ручное вмешательство и распознанная правка открывают новый контекст. Обычное прощание сохраняет память. Команда `/clear` очищает содержимое диалога и отменяет старые задания. Метаданные доставки, финансовые записи и ранее созданные резервные копии могут сохраниться. Команда не гарантирует физического стирания данных с диска.
+
+### Медиа и генерация
+
+`/transcribe` отправляет распознанный текст по частям через очередь доставки. При `STT_LANGUAGE=auto` язык определяется автоматически. Значения `ru` и `en` подходят для заранее известного языка. Для русской речи используется GigaAM v3. Если в первой расшифровке преобладает латиница, сервис переключается на Whisper small. На коротких и смешанных фразах возможны ошибки выбора языка. Для этого сервиса укажите `STT_MODEL_ID=iigorbot/gigaam-v3-whisper-small`. Прежнее имя модели также поддерживается.
+
+Явный ответ на сообщение выбирает вложение. Для уточняющего вопроса о деталях изображения бот может повторно открыть единственную фотографию из двух последних взаимодействий за пять минут. Видео анализируется по отдельным кадрам. При нехватке данных ответ может быть неполным.
+
+`AI_TIMEOUT_MS` по умолчанию даёт каждому провайдеру 300000 мс. В AUTO возможны две последовательные попытки. `PROCESSOR_TIMEOUT_MS` добавляет время на подготовку. В старом `.env` обновите `AI_TIMEOUT_MS` вручную.
 
 ## Структура проекта
 
@@ -145,6 +153,8 @@ iigorbot/
 
 ## Roadmap
 
+14/27 (51,85%)
+
 ### 01 · Foundation
 
 - [x] Инициализация TypeScript-проекта и Git
@@ -165,8 +175,8 @@ iigorbot/
 
 - [x] Интеграция Qwen3.5-4B через llama.cpp
 - [x] Persona, стиль общения и структурированные решения · OpenRouter + fallback (03.2.1)
-- [ ] Контекст диалога и изоляция памяти
-- [ ] Анализ фотографий через локальную модель и транскрибация голосовых через Speaches
+- [x] Контекст диалога и изоляция памяти
+- [x] Анализ фотографий через локальную модель и транскрибация голосовых через GigaAM и Whisper
 - [ ] Интеграция Tavily, Wikipedia и DeepL
 - [ ] Проверка качества ответов, русского STT, vision и ресурсных лимитов
 

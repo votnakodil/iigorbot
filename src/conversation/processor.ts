@@ -42,6 +42,25 @@ function limitText(text: string, limit: number) {
   return text.slice(0, boundary?.index ?? limit).trimEnd();
 }
 
+export function transcriptParts(text: string, limit = MAX_TEXT_LENGTH) {
+  const parts: string[] = [];
+  const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+  const sentences = new Intl.Segmenter(undefined, { granularity: "sentence" });
+  while (text.length > limit) {
+    const end = graphemes.segment(text).containing(limit)?.index ?? limit;
+    if (!end) {
+      throw new Error("Oversized grapheme");
+    }
+    const chunk = text.slice(0, end);
+    const sentence = sentences.segment(text).containing(end - 1)?.index ?? 0;
+    const boundary = [chunk.lastIndexOf("\n") + 1, sentence, chunk.lastIndexOf(" ") + 1].find((i) => i >= limit * 0.8 && graphemes.segment(text).containing(i)?.index === i);
+    const split = boundary ?? end;
+    parts.push(text.slice(0, split));
+    text = text.slice(split);
+  }
+  return [...parts, text];
+}
+
 export function validateResult(task: Task, value: unknown) {
   const parsed = result.parse(value);
   const actions: Action[] = [];
@@ -54,7 +73,7 @@ export function validateResult(task: Task, value: unknown) {
 
   const chat = task.conversation;
   const inlineId = task.type === JOB_TYPE.INLINE ? task.inlineId : undefined;
-  const texts = inlineId ? [parsed.texts.join("\n\n")] : parsed.texts;
+  const texts = task.type === JOB_TYPE.TRANSCRIBE ? parsed.texts.flatMap((text) => transcriptParts(text)) : inlineId ? [parsed.texts.join("\n\n")] : parsed.texts;
   const prefix = chat.mode === CONVERSATION_MODE.BUSINESS ? MESSAGE.BUSINESS_PREFIX : "";
 
   for (const text of texts) {

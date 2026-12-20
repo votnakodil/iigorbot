@@ -88,7 +88,7 @@ export function jobStore(database: Database, conversations: Conversations, merge
     }
   }
 
-  function planGroup(chat: Conversation, now: number, date: number) {
+  function planGroup(chat: Conversation, now: number, date: number, album?: string) {
     if (chat.mode === CONVERSATION_MODE.INLINE) {
       return { deadline: now };
     }
@@ -100,6 +100,9 @@ export function jobStore(database: Database, conversations: Conversations, merge
     }
 
     const leader = String(last.id);
+    if (album && get(database, "SELECT 1 FROM messages WHERE conversation_id=? AND turn_id=? AND json_extract(media,'$.album')<>? LIMIT 1", chat.id, leader, album)) {
+      return { deadline };
+    }
     const until = Math.min(deadline, Number(last.created_at) + merge.mergeMaxWaitMs);
     const running = last.status === JOB_STATUS.RUNNING;
     if (running) {
@@ -219,7 +222,7 @@ export function jobStore(database: Database, conversations: Conversations, merge
       return;
     }
 
-    const group = planGroup(conversation, update.received_at, date);
+    const group = planGroup(conversation, update.received_at, date, media?.album);
     const message = conversations.addMessage({
       conversation_id: conversation.id,
       role: MESSAGE_ROLE.USER,

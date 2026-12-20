@@ -4,7 +4,7 @@ import { type Task, validateResult } from "../../src/conversation/processor.ts";
 import { completeText } from "../../src/llm/client.ts";
 import { createTextProcessors } from "../../src/llm/processor.ts";
 
-const config = { apiUrl: "http://iigorbot-ai:8080/v1", modelId: "Qwen3.5-4B", contextTokens: 4096, timeoutMs: 120000 };
+const config = { apiUrl: "http://iigorbot-ai:8080/v1", modelId: "Qwen3.5-4B", contextTokens: 4096, timeoutMs: 300000 };
 const messages = [{ role: "user", content: "private input" }] as const;
 const controller = new AbortController();
 const message = { role: "assistant", content: " ответ " };

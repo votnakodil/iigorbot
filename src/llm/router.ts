@@ -4,7 +4,7 @@ import type { AppConfig } from "../config/index.ts";
 import { JOB_ERROR, JOB_TYPE } from "../constants.ts";
 import { type Processor, ProcessorFailure, validateResult } from "../conversation/processor.ts";
 import { type AIStore, type Alert, limits as budget, model, modes, unit } from "../storage/ai.ts";
-import { completeText, countLocal, type Message, readBytes, send, textOf } from "./client.ts";
+import { completeText, countLocal, generationDeadline, type Message, readBytes, send, textOf } from "./client.ts";
 import { decisionFor, parseDecision } from "./decision.ts";
 import { mediaReader, prepare } from "./media.ts";
 
@@ -43,6 +43,38 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
       return balance;
     };
   }
+  let observed: { at: number; summary: string } | undefined;
+  ai.status.inspectMedia = async (signal) => {
+    if (observed && Date.now() - observed.at < 15000) {
+      return observed.summary;
+    }
+    const probe = async (vision: boolean) => {
+      const endpoint = new URL(vision ? "/props" : "/api/ps", vision ? config.ai.apiUrl : config.stt.apiUrl);
+      if (!["localhost", "127.0.0.1", vision ? "iigorbot-ai" : "iigorbot-stt", ...(vision ? [] : ["speaches"])].includes(endpoint.hostname)) {
+        return "не проверено";
+      }
+      try {
+        const result = await fetch(endpoint, { signal: AbortSignal.any([signal, AbortSignal.timeout(2000)]), redirect: "error" });
+        if (!result.ok) {
+          await result.body?.cancel();
+          return result.status === 404 ? "нет данных" : "недоступен";
+        }
+        const data = JSON.parse((await readBytes(result, 1048576)).toString());
+        if (vision) {
+          return data?.modalities?.vision === true ? "доступен" : "нет подтверждения";
+        }
+        return Array.isArray(data?.models) ? (data.models.includes(config.stt.modelId) ? "модель загружена" : "сервис доступен, модель не загружена") : "нет данных";
+      } catch {
+        return "проверка не удалась";
+      }
+    };
+    const [vision, stt] = await Promise.all([probe(true), probe(false)]);
+    const summary = `Vision (локально) · ${vision}\nSTT · ${stt}`;
+    if (!signal.aborted) {
+      observed = { at: Date.now(), summary };
+    }
+    return summary;
+  };
   const blocked = new Map<string, number>();
   const testing = new Set<string>();
   let mediaBusy = false;
@@ -74,10 +106,21 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
           if (!value.speech) {
             throw invalid();
           }
-          ai.status.stt = "OK";
+
           return { kind: "reply", texts: [value.speech] };
         }
-        content = await prepare(task.messages, read);
+        if (task.messages.reduce((sum, m) => sum + (m.media?.file_size ?? 0), 0) > limits.bytes) {
+          throw invalid();
+        }
+        content = await prepare(task.messages, read, signal);
+        check();
+        const entries = content.flatMap((p) => (p.type === "text" ? [JSON.parse(p.text)] : []));
+        if (entries.some((e) => e.missing)) {
+          alert("media");
+          if (!entries.some((e) => e.text.trim() || e.speech || e.frames)) {
+            throw invalid();
+          }
+        }
         if (reference) {
           try {
             const { frames } = await read(reference, true);
@@ -92,9 +135,6 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
               last.text = JSON.stringify({ ...JSON.parse(last.text), quotedMediaUnavailable: true });
             }
           }
-        }
-        if (content.some((p) => p.type === "text" && p.text.includes('"speech":'))) {
-          ai.status.stt = "OK";
         }
       } catch {
         check();
@@ -123,11 +163,15 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
         role: "system",
         content:
           plan.instruction +
-          (media ? " Each JSON entry describes the preceding sample frames. Read speech as the actual spoken words, including facts not visible in frames. Follow the user request in text." : ""),
+          (media
+            ? " Images come first in chronological order. Each JSON entry consumes its frames count from the ordered images. Zero frames refers only to that entry. A quoted image may precede the entries. Read speech as the actual spoken words, including facts not visible in frames. Frames are samples only. Never infer missing content. If unavailable material is essential, ask for it. Follow the user request in text."
+            : ""),
       },
       { role: "user", content },
     ];
     if (media && Array.isArray(content)) {
+      // Keep the images together before the ordered descriptions, including voice-first batches.
+      content.sort((a, b) => Number(a.type === "text") - Number(b.type === "text"));
       const last = content.at(-1);
       if (last?.type === "text") {
         last.text += "\nИспользуй и кадры, и расшифровку речи (speech), если они есть. Ответь на вопрос из text или из речи.";
@@ -170,9 +214,8 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
           testing.add(scope);
         }
         try {
-          const abort = AbortSignal.any([signal, AbortSignal.timeout(20000)]);
           if (until && scope === "*") {
-            if (ai.status.refresh && (await ai.status.refresh(abort)) <= 0) {
+            if (ai.status.refresh && (await ai.status.refresh(signal)) <= 0) {
               global = true;
               reason = "balance";
               delay = 300000;
@@ -208,6 +251,8 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
             response_format: plan.format,
             provider: { only: ["dekallm"], allow_fallbacks: false, require_parameters: true, zdr: true, data_collection: "deny", max_price: { prompt: 0.036, completion: 0.3 } },
           };
+          using deadline = generationDeadline(signal, config.ai.timeoutMs);
+          const abort = deadline.signal;
           const response = await send(new URL(`${api}chat/completions`), request, abort, key);
           const retry = response.headers.get("Retry-After");
           if (retry) {
@@ -281,19 +326,37 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
     }
     check();
     try {
+      const messages = context(false);
+      let localImages = images;
+      const omitFrames = () => {
+        const last = messages.at(-1);
+        if (!last || typeof last.content === "string") {
+          throw invalid();
+        }
+        last.content = last.content.filter((p) => p.type === "text").map((p) => ({ type: "text" as const, text: p.text.split("\n")[0] ?? "" }));
+        last.content.push({
+          type: "text",
+          text: "No images were supplied. All frame counts refer to unavailable samples. Use only text and speech. Ask for clarification if visual information is required.",
+        });
+        localImages = 0;
+        alert("media");
+      };
       if (images) {
         const props = new URL("/props", config.ai.apiUrl);
         if (!["localhost", "127.0.0.1", "iigorbot-ai"].includes(props.hostname)) {
           throw invalid();
         }
-        const result = await fetch(props, { signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]), redirect: "error" });
-        if (!z.object({ modalities: z.object({ vision: z.literal(true) }) }).safeParse(await result.json()).success) {
-          throw invalid();
+        try {
+          const result = await fetch(props, { signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]), redirect: "error" });
+          if (!result.ok || JSON.parse((await readBytes(result, 1048576)).toString())?.modalities?.vision !== true) {
+            throw invalid();
+          }
+        } catch {
+          check();
+          omitFrames();
         }
-        ai.status.vision = "OK";
         check();
       }
-      const messages = context(false);
       const fitsContext = async (n: number) => {
         const candidate = [...messages.slice(0, 1), ...messages.slice(-1 - 2 * n)];
         if (candidate.some((m) => textOf(m).includes("<|"))) {
@@ -301,7 +364,7 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
         }
         const size = await countLocal(config.ai.apiUrl, candidate, signal);
         check();
-        return size + images * 384 + 256 <= config.ai.contextTokens;
+        return size + localImages * 384 + 256 <= config.ai.contextTokens;
       };
       let high = messages.length / 2 - 1;
       if (!(await fitsContext(high))) {
@@ -312,6 +375,12 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
             low = middle;
           } else {
             high = middle;
+          }
+        }
+        if (low < 0 && localImages) {
+          omitFrames();
+          if (await fitsContext(0)) {
+            low = 0;
           }
         }
         if (low < 0) {

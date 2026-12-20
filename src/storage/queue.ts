@@ -89,7 +89,7 @@ const RETRY = `
 const GROUP_MESSAGES = `
   SELECT source_message_id AS messageId, content AS text, media, created_at AS date
   FROM messages WHERE conversation_id = ? AND turn_id = ? AND role = 'user'
-  ORDER BY id LIMIT ?
+  ORDER BY CASE WHEN EXISTS (SELECT 1 FROM messages a WHERE a.conversation_id=messages.conversation_id AND a.turn_id=messages.turn_id AND json_extract(a.media,'$.album') IS NOT NULL) THEN CAST(source_message_id AS INTEGER) END,id LIMIT ?
 `;
 
 const START = `

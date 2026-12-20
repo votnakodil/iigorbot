@@ -28,7 +28,7 @@ describe("loadConfig", () => {
       telegram: { botToken: validEnvironment.TELEGRAM_BOT_TOKEN, ownerUserId: validEnvironment.TELEGRAM_OWNER_USER_ID },
       storage: { sqlitePath: "/data/test.sqlite" },
       ai: { apiUrl: validEnvironment.AI_API_URL, modelId: validEnvironment.AI_MODEL_ID, contextTokens: 2048, timeoutMs: 2000 },
-      stt: { apiUrl: validEnvironment.STT_API_URL, modelId: validEnvironment.STT_MODEL_ID, timeoutMs: 3000 },
+      stt: { apiUrl: validEnvironment.STT_API_URL, modelId: validEnvironment.STT_MODEL_ID, timeoutMs: 3000, language: "auto" },
       tools: { tavily: { enabled: true, apiKey: "synthetic-search-key" }, wikipedia: { enabled: true }, deepl: { enabled: true, apiKey: "synthetic-translation-key" } },
       conversation: {
         maxInteractions: 5,
@@ -48,7 +48,7 @@ describe("loadConfig", () => {
     expect(config.application).toEqual({ environment: "development", logLevel: "info" });
     expect(config.storage.sqlitePath).toBe("./data/iigorbot.sqlite");
     expect(config.ai.contextTokens).toBe(4096);
-    expect(config.ai.timeoutMs).toBe(120000);
+    expect(config.ai.timeoutMs).toBe(300000);
     expect(config.stt.timeoutMs).toBe(120000);
     expect(config.tools).toEqual({ tavily: { enabled: false, apiKey: undefined }, wikipedia: { enabled: false }, deepl: { enabled: false, apiKey: undefined } });
     expect(config.conversation).toEqual({
@@ -87,9 +87,11 @@ describe("loadConfig", () => {
     ["AI_CONTEXT_TOKENS", "4097"],
     ["AI_CONTEXT_TOKENS", "0"],
     ["AI_TIMEOUT_MS", "-1"],
+    ["AI_TIMEOUT_MS", "600001"],
     ["AI_TIMEOUT_MS", "1.5"],
     ["AI_TIMEOUT_MS", "1e3"],
     ["STT_TIMEOUT_MS", "600001"],
+    ["STT_LANGUAGE", "invalid"],
     ["STT_TIMEOUT_MS", ""],
     ["STT_TIMEOUT_MS", "9007199254740999999"],
     ["CONVERSATION_MAX_INTERACTIONS", "11"],

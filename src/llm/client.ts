@@ -95,6 +95,17 @@ export async function countLocal(apiUrl: string, messages: Message[], signal: Ab
   return zod.object({ tokens: zod.array(zod.int()).min(1) }).parse(await post("/tokenize", { content: prompt, add_special: true, parse_special: true })).tokens.length;
 }
 
+export function generationDeadline(signal: AbortSignal, ms: number) {
+  const timer = new AbortController();
+  const handle = setTimeout(() => timer.abort(), ms);
+  return {
+    signal: AbortSignal.any([signal, timer.signal]),
+    [Symbol.dispose]() {
+      clearTimeout(handle);
+    },
+  };
+}
+
 export async function completeText(config: AppConfig["ai"], messages: Message[], signal: AbortSignal, responseFormat?: object, counted = false) {
   const { apiUrl, modelId, contextTokens, timeoutMs } = config;
   const url = endpoint(apiUrl);
@@ -109,8 +120,8 @@ export async function completeText(config: AppConfig["ai"], messages: Message[],
 
   const request = { model: modelId, messages, max_tokens: MAX_TOKENS, stream: false, ...(responseFormat && { ...SAMPLING, response_format: responseFormat }) };
 
-  const timeout = AbortSignal.timeout(timeoutMs);
-  const abort = AbortSignal.any([signal, timeout]);
+  using deadline = generationDeadline(signal, timeoutMs);
+  const abort = deadline.signal;
   try {
     signal.throwIfAborted();
     const response = await send(url, request, abort);
@@ -136,7 +147,7 @@ export async function completeText(config: AppConfig["ai"], messages: Message[],
     return result.choices[0].message.content;
   } catch (error) {
     signal.throwIfAborted();
-    if (timeout.aborted) {
+    if (abort.aborted) {
       throw new ProcessorFailure(JOB_ERROR.TIMEOUT);
     }
     if (error instanceof ProcessorFailure) {

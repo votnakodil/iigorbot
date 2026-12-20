@@ -4,12 +4,16 @@ import { join } from "node:path";
 import { Database } from "node:sqlite";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { runApplication } from "../../src/application.ts";
+import { loadConfig } from "../../src/config/index.ts";
 import { DAY_MS, JOB_ERROR, JOB_TYPE, MAX_GROUP_SIZE } from "../../src/constants.ts";
 import { dispatch } from "../../src/conversation/dispatcher.ts";
 import { type Processor, ProcessorFailure, type Task, validateResult } from "../../src/conversation/processor.ts";
 import { startQueue } from "../../src/conversation/queue.ts";
+import * as media from "../../src/llm/media.ts";
 import { createTextProcessors } from "../../src/llm/processor.ts";
+import { providers } from "../../src/llm/router.ts";
 import { DEFAULT_POLICY } from "../../src/preferences.ts";
+import { model } from "../../src/storage/ai.ts";
 import { type ConversationIdentity, Storage } from "../../src/storage/index.ts";
 import { migrate, migrations } from "../../src/storage/migrations.ts";
 import { createTelegramTransport, DeliveryRefusal, type TelegramTransport } from "../../src/telegram/api.ts";
@@ -541,7 +545,7 @@ test("upgrades populated version 4 with existing delivery, preferences and react
     database.exec(seed);
   }
   storage = Storage.open(legacy);
-  expect(storage.diagnostics().schemaVersion).toBe(8);
+  expect(storage.diagnostics().schemaVersion).toBe(9);
   expect(storage.history("c")[0]?.content).toBe("old");
   expect(storage.getJob("j")?.status).toBe("sent");
   expect(storage.getOutbox("j")[0]?.content).toBe("answer");
@@ -2327,4 +2331,155 @@ test("inline never reads ordinary turns or attachments", () => {
   const other = { ...task, id: "next", conversation: { ...task.conversation, mode: "inline" as const } };
   expect(storage.ai.history(other, false)).toEqual([]);
   expect(storage.ai.referencedMedia(other, false, 10)).toBeUndefined();
+});
+
+test("cloud reservation survives restart and prevents another charge", () => {
+  incoming(1);
+  const task = reserve();
+  expect(storage.ai.reserve(task, base, "text", "test", 1)).toBeDefined();
+  restart();
+  expect(storage.ai.reserve({ ...task, attempt: 2 }, base + 600000, "text", "test", 1)).toBeUndefined();
+});
+test.each([2, 5, 10])("orders %i album members after replay and restart", (n) => {
+  const items = Array.from({ length: n }, (_, i) => {
+    const entry = message(n - i);
+    return { ...entry, message: { ...entry.message, text: undefined, caption: String(n - i), media_group_id: "one", photo: [{ file_id: String(n - i), width: 100, height: 100 }] } };
+  });
+  commit(items);
+  restart();
+  const job = reserve();
+  if (job.type === "transcribe") {
+    throw new Error();
+  }
+  expect(job.messages.map((m) => m.text)).toEqual(Array.from({ length: n }, (_, i) => String(i + 1)));
+});
+test("long transcript survives restart after the first confirmed part", () => {
+  const audio = message(2);
+  commit([message(1, "/transcribe"), { ...audio, update_id: ++sequence, message: { ...audio.message, text: undefined, voice: { file_id: "sample" } } }]);
+  const job = reserve();
+  expect(job.type).toBe("transcribe");
+  const text = `${"Я".repeat(4095)}👩‍💻${" Слово. ".repeat(1400)}Конец`;
+  const q = prepare(job, [text]);
+  const parts = storage.getOutbox(job.id);
+  expect(parts.map((p) => p.content).join("")).toBe(text);
+  expect(parts.every((p) => p.content.length <= 4096)).toBe(true);
+  expect(parts[1]?.content.startsWith("👩‍💻")).toBe(true);
+  q.delivered(take(), CONFIRMED, DELIVERY_TIME);
+  restart();
+  expect(storage.queue(options).takePart(base + 5000, []).part?.part).toBe(2);
+});
+test.each(["cloud", "local"] as const)("recent single photo for a follow-up in %s", (route) => {
+  const photo = { ...message(1).message, text: undefined, caption: "test", photo: [{ file_id: "photo1", width: 100, height: 100 }] };
+  commit([{ update_id: sequence, message: photo }]);
+  const task = reserve();
+  storage.ai.remember(task, route, []);
+  prepare(task, ["ok"]).delivered(take(), CONFIRMED, DELIVERY_TIME);
+  vi.setSystemTime(base + 3000);
+  commit([message(2, "А справа что написано?")]);
+  restart();
+  const next = reserve(4000);
+  expect(storage.ai.referencedMedia(next, false, 10)?.file_id).toBe("photo1");
+  expect(!!storage.ai.referencedMedia(next, true, 10)).toBe(route === "cloud");
+  vi.setSystemTime(base + 301000);
+  expect(storage.ai.referencedMedia(next, false, 10)).toBeUndefined();
+});
+test.each(["ordinary", "business"] as const)("multimodal %s survives two deadlines and restart", async (mode) => {
+  const isBusiness = mode === "business";
+  const photo = [{ file_id: "sample", width: 320, height: 200 }];
+  if (isBusiness) {
+    const chat = storage.createConversation({ ...ordinary, mode, connection_id: "biz", scope_id: "200" });
+    storage.saveSettings({ conversation_id: chat.id, allow_auto: true, owner_pause: false, tool_policy: policy.tools, style: {}, retention: {} });
+    commit([rights("biz", true)]);
+    const event = businessMessage();
+    commit([{ ...event, business_message: { ...event.business_message, text: undefined, caption: "Какой цвет?", photo } }]);
+  } else {
+    const event = message(1);
+    commit([{ ...event, message: { ...event.message, text: undefined, caption: "Какой цвет?", photo } }]);
+  }
+  const q = storage.queue({ ...options, processorTimeoutMs: 900000 });
+  vi.setSystemTime(DELIVERY_TIME);
+  const job = q.reserve(Date.now(), []).task;
+  if (!job || job.type === "transcribe") {
+    throw new Error();
+  }
+  const read = vi.fn(async () => ({ kind: "image" as const, frames: ["data:image/jpeg;base64,AA=="] }));
+  using reader = vi.spyOn(media, "mediaReader").mockReturnValue(read);
+  const config = loadConfig({ ...validEnvironment, AI_API_URL: "http://localhost:8080" });
+  const run = providers(config, storage.ai, { OPENROUTER_KEY_FILE: ".nvmrc" })[job.type];
+  const result = { kind: "reply", intent: "continue", texts: ["Красный"], ...(!isBusiness && { reactions: [] }) };
+  const calls: string[] = [];
+  vi.stubGlobal("fetch", async (url: URL, init: RequestInit) => {
+    if (url.pathname === "/props") {
+      return Response.json({ modalities: { vision: true } });
+    }
+    if (url.pathname === "/apply-template") {
+      return Response.json({ prompt: "test" });
+    }
+    if (url.pathname === "/tokenize") {
+      return Response.json({ tokens: [1] });
+    }
+    const body = JSON.parse(String(init.body));
+    calls.push(body.model);
+    if (body.model === model) {
+      return new Promise((_resolve, reject) => init.signal?.addEventListener("abort", () => reject(new Error("timeout")), { once: true }));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 299000));
+    return Response.json({ model: config.ai.modelId, choices: [{ finish_reason: "stop", message: { role: "assistant", content: JSON.stringify(result) } }] });
+  });
+  try {
+    const output = run(job, signal, () => q.isCurrent(job, Date.now()));
+    await vi.advanceTimersByTimeAsync(301000);
+    expect(q.recover(Date.now(), []).at).toBe(DELIVERY_TIME + 900000);
+    expect(q.reserve(Date.now(), []).task).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(298000);
+    q.complete(job, validateResult(job, await output), Date.now());
+    const part = take(Date.now(), q);
+    q.delivered(part, { ...CONFIRMED, text: "Красный" }, Date.now());
+    expect(reader).toHaveBeenCalledOnce();
+    expect(read).toHaveBeenCalledOnce();
+    expect(calls).toEqual([model, config.ai.modelId]);
+    restart();
+    expect(storage.getJob(job.id)?.status).toBe("sent");
+    expect(storage.getOutbox(job.id)).toHaveLength(1);
+    expect(storage.queue(options).takePart(Date.now() + 10000, []).part).toBeUndefined();
+    expect(storage.ai.history({ ...job, id: "next" }, true)).toEqual([]);
+    expect(storage.ai.history({ ...job, id: "next" }, false)).toHaveLength(1);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+test("two albums inside one merge window remain separate after restart", () => {
+  const events = ["a", "a", "b", "b"].map((album, index) => {
+    const event = message(index + 1);
+    return { ...event, message: { ...event.message, text: undefined, media_group_id: album, photo: [{ file_id: String(index), width: 100, height: 100 }] } };
+  });
+  commit(events);
+  restart();
+  const first = reserve();
+  if (first.type === "transcribe") {
+    throw new Error();
+  }
+  expect(first.messages.map((m) => m.media?.album)).toEqual(["a", "a"]);
+  prepare(first, ["ok"]).delivered(take(), CONFIRMED, DELIVERY_TIME);
+  const second = reserve(5000);
+  if (second.type === "transcribe") {
+    throw new Error();
+  }
+  expect(second.messages.map((m) => m.media?.album)).toEqual(["b", "b"]);
+});
+test("version 8 upgrade preserves settings, speech and usage", () => {
+  using db = new Database(":memory:");
+  migrate(db, migrations.slice(0, 8));
+  db.exec(`INSERT INTO conversations(id,bot_id,mode,scope_id,updated_at) VALUES('c','42','ordinary','100',0);
+ INSERT INTO jobs(id,conversation_id,generation,type,payload,status,not_before,idempotency_key,created_at,updated_at,speech) VALUES('one','c',1,'ordinary_text','{}','sent',0,'key',1,1,'["Hello"]');
+ INSERT INTO ai_settings(bot,value) VALUES('42','{"ordinary":"LOCAL"}');
+ INSERT INTO ai_usage(bot,started,mode,media,model,reserved,cost) VALUES('42',1,'ordinary','text','demo',100,10)`);
+  migrate(db);
+  migrate(db);
+  expect(db.prepare("SELECT speech,cloud_started FROM jobs").get()).toMatchObject({ speech: '["Hello"]', cloud_started: 0 });
+  expect(db.prepare("SELECT value FROM ai_settings").get()?.value).toContain("LOCAL");
+  expect(db.prepare("SELECT cost FROM ai_usage").get()?.cost).toBe(10);
+  expect(db.prepare("pragma integrity_check").get()?.integrity_check).toBe("ok");
+  expect(db.prepare("pragma foreign_key_check").all()).toEqual([]);
 });

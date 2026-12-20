@@ -240,7 +240,7 @@ function buildMenu(context: MenuContext, action: MenuAction): MenuView {
       }
       ai.save(context.botId, settings);
       const buttons: MenuView["buttons"] = [];
-      const lines = [`🧠 AI · OpenRouter ${status.cloud}`, `Vision ${status.vision} · STT ${status.stt}`, `Локальная модель ${status.localModel}`];
+      const lines = [`🧠 AI · OpenRouter ${status.cloud}`, `Локальная модель ${status.localModel}`];
       for (const mode of modes) {
         const name = settings.models[mode] ?? status.defaults[mode] ?? model;
         const usage = ai.stats(context.now, mode).month;
