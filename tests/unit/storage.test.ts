@@ -205,7 +205,7 @@ describe("jobs, outbox and updates", () => {
   });
 
   test("rejects cross-bot jobs and updates", () => {
-    const other = storage.createConversation({ ...identity, bot_id: "other" }).id;
+    const other = storage.createConversation({ ...identity, bot_id: "123" }).id;
     const processedUpdate = update();
     const foreignJob = job({ conversation_id: other });
     const batch = [{ update: processedUpdate, jobs: [foreignJob] }];
@@ -311,4 +311,71 @@ test("rejects async callbacks before executing them", () => {
 test.each(["01", "-1", "1.0", " 3", "1e2"])("rejects noncanonical update ID %s without advancing the cursor", (id) => {
   expect(() => storage.saveCursor(identity.bot_id, undefined, [id], at)).toThrow("Invalid or unprocessed polling prefix");
   expect(storage.getCursor(identity.bot_id)).toBeUndefined();
+});
+
+test.each([1, 2, 3, 4, 5, 6, 7, 8, 9])("upgrades version %i with existing data and remains idempotent", (version) => {
+  using database = new Database(":memory:");
+  migrate(database, migrations.slice(0, version));
+  database.exec(
+    "INSERT INTO conversations(id,bot_id,mode,scope_id,updated_at) VALUES('keep','42','ordinary','100',1); INSERT INTO messages(conversation_id,role,content,created_at,turn_id) VALUES('keep','user','synthetic',1,'turn')",
+  );
+  migrate(database);
+  migrate(database);
+  expect(database.prepare("PRAGMA user_version").get()?.user_version).toBe(10);
+  expect(database.prepare("SELECT content FROM messages").all()).toEqual([{ content: "synthetic" }]);
+  expect(database.prepare("SELECT count(*) n FROM pragma_table_list WHERE strict=1 AND schema='main'").get()?.n).toBe(20);
+  expect(database.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(database.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
+});
+
+test("invalid recovery, stale epoch and unrecorded prefixes leave cursor unchanged", () => {
+  const first = update({ update_id: "10" });
+  const cursor = storage.commitUpdates(first.bot_id, undefined, [{ update: first, jobs: [] }], at);
+  const next = update({ update_id: "12" });
+  expect(() => storage.commitUpdates(first.bot_id, cursor.last_committed_offset, [{ update: next, jobs: [] }], at + 1, { epoch: 1, recover: false })).toThrow("Stale polling cursor");
+  expect(() => storage.commitUpdates(first.bot_id, cursor.last_committed_offset, [{ update: next, jobs: [] }], at + 1, { epoch: 0, recover: true })).toThrow("Invalid polling recovery");
+  expect(() => storage.commitUpdates(first.bot_id, cursor.last_committed_offset, [{ update: update({ update_id: "9" }), jobs: [] }], at + 1)).toThrow("Invalid polling prefix");
+  expect(storage.getCursor(first.bot_id)).toEqual(cursor);
+  expect(storage.hasUpdate(first.bot_id, "12")).toBe(false);
+});
+
+test.each(["wrong-bot", "wrong-mode", "not-accepted", "mixed"])("rejects invalid ordinary ingress: %s", (reason) => {
+  const item = update({ update_id: "10", disposition: reason === "not-accepted" ? "denied" : "accepted" });
+  const incoming = {
+    identity: { ...identity, bot_id: reason === "wrong-bot" ? "another" : identity.bot_id, mode: reason === "wrong-mode" ? ("inline" as const) : ("ordinary" as const) },
+    messageId: "1",
+    content: "synthetic",
+  };
+  expect(() => storage.commitUpdates(item.bot_id, undefined, [{ update: item, jobs: reason === "mixed" ? [job()] : [], incoming }], at)).toThrow("Invalid ordinary incoming update");
+  expect(storage.getCursor(item.bot_id)).toBeUndefined();
+  expect(storage.hasUpdate(item.bot_id, item.update_id)).toBe(false);
+});
+
+test("rejects a job from a different bot without committing the preceding message", () => {
+  const other = storage.createConversation({ ...identity, bot_id: "123" });
+  const item = update({ update_id: "10" });
+  const incoming = message({ source_update_id: item.update_id });
+  expect(() => storage.commitUpdates(item.bot_id, undefined, [{ update: item, messages: [incoming], jobs: [job({ conversation_id: other.id })] }], at)).toThrow("Mismatched job bot");
+  expect(storage.history(conversation)).toEqual([]);
+  expect(storage.getCursor(item.bot_id)).toBeUndefined();
+  expect(storage.hasUpdate(item.bot_id, item.update_id)).toBe(false);
+});
+
+test("rolls back an entire unordered or cross-bot polling batch", () => {
+  const first = update({ update_id: "10" });
+  for (const last of [update({ update_id: "9" }), update({ update_id: "11", bot_id: "123" })]) {
+    expect(() =>
+      storage.commitUpdates(
+        first.bot_id,
+        undefined,
+        [
+          { update: first, jobs: [] },
+          { update: last, jobs: [] },
+        ],
+        at,
+      ),
+    ).toThrow(/Unordered polling prefix|Mismatched update bot/);
+    expect(storage.hasUpdate(first.bot_id, first.update_id)).toBe(false);
+    expect(storage.getCursor(first.bot_id)).toBeUndefined();
+  }
 });

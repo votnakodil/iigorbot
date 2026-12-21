@@ -840,3 +840,73 @@ test("owner can change global and local tool access across restart", () => {
   restart();
   expect(storage.ai.read("42").access).toEqual({ "web_search.local": true, read_page: false });
 });
+
+test("model options are owner-bound, persist and reflect the selected model", () => {
+  storage.ai.status.models = ["vendor/first", "vendor/second"];
+  runCommand("/settings");
+  click("🧠 AI");
+  const action = data("ordinary vendor/second");
+  commit([callback(action, menuId, peer)]);
+  expect(storage.ai.read("42").models).toEqual({});
+  click("ordinary vendor/second");
+  expect(menu?.text).toContain("ordinary · AUTO · vendor/second");
+  restart();
+  expect(storage.ai.read("42").models).toEqual({ ordinary: "vendor/second" });
+});
+
+test.each([
+  ["🧠 AI", false],
+  ["🛠 Инструменты", false],
+  ["🧠 AI", true],
+] as const)("Gateway refreshes %s, failed media %s", async (label, mediaFails) => {
+  const controller = new AbortController();
+  storage.ai.status.inspectTools = vi.fn(async () => "SearXNG · доступен");
+  storage.ai.status.inspectMedia = vi.fn(async () => {
+    if (mediaFails) {
+      throw Error("private detail");
+    }
+    return "Vision · доступен";
+  });
+  storage.ai.status.refresh = vi.fn(async () => {
+    throw new Error("private detail");
+  });
+  let count = 0;
+  let action = "";
+  const edited: string[] = [];
+  await new TelegramGateway({
+    storage,
+    ownerId: "100",
+    now: () => time,
+    transport: {
+      getMe: async () => bot,
+      getUpdates: async () => {
+        if (++count === 1) {
+          return [messageUpdate("/settings")];
+        }
+        if (count === 2) {
+          return [callback(action, 700)];
+        }
+        controller.abort();
+        return [];
+      },
+      sendAdminMessage: async (_id, _text, keyboard) => {
+        const button = keyboard.inline_keyboard.flat().find((b) => b.text === label);
+        if (!button || !("callback_data" in button)) {
+          throw Error("missing button");
+        }
+        action = button.callback_data;
+        return { message_id: 700, chat: { id: 100, type: "private" } };
+      },
+      editAdminMessage: async (_id, _msg, text) => {
+        edited.push(text);
+        return true;
+      },
+    },
+  }).run(controller.signal);
+  expect(edited).toHaveLength(1);
+  expect(edited[0]).toContain(label === "🧠 AI" ? (mediaFails ? "Проверка Vision и STT не удалась" : "Vision · доступен") : "SearXNG · доступен");
+  if (label === "🧠 AI") {
+    expect(edited[0]).toContain("Баланс OpenRouter, USD — недоступен");
+  }
+  expect(edited[0]).not.toContain("private detail");
+});

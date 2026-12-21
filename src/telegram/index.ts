@@ -190,7 +190,7 @@ export class TelegramGateway {
     }
     if (action.refreshAI) {
       const status = storage.ai.status;
-      const media = status.inspectMedia?.(signal);
+      const media = status.inspectMedia?.(signal).catch(() => "Проверка Vision и STT не удалась");
       try {
         if (status.refresh) {
           await status.refresh(signal);
@@ -198,7 +198,9 @@ export class TelegramGateway {
       } catch {
         status.balance = "недоступен";
       }
-      action.text += `\n${(await media) ?? "Vision и STT не настроены"}\nБаланс OpenRouter, USD — ${status.balance}`;
+      const summary = await media;
+      signal.throwIfAborted();
+      action.text += `\n${summary ?? "Vision и STT не настроены"}\nБаланс OpenRouter, USD — ${status.balance}`;
     }
     if (action.kind === RESPONSE.ADMIN_EDIT) {
       if (action.messageId) {

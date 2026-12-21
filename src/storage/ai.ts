@@ -78,6 +78,9 @@ export function aiStore(db: Database) {
     return { day: sums(day), month: sums(month) };
   }
   function reserve(task: Task, now: number, media: string, name: string, upper: number, final = false) {
+    if (!Number.isSafeInteger(upper) || upper <= 0) {
+      return undefined;
+    }
     return atomic(db, () => {
       const bot = task.conversation.bot_id;
       const ratio = read(bot).percent / 100;
@@ -86,8 +89,22 @@ export function aiStore(db: Database) {
       if (upper > amount || day.held + amount > limits.day * ratio || month.held + amount > limits.month * ratio) {
         return undefined;
       }
-      const job = get(db, "SELECT cloud_started,final_started,tool_status FROM jobs WHERE id=?", task.id);
-      if (final ? !job?.cloud_started || job.final_started || !job.tool_status || job.tool_status === "pending" : job?.cloud_started) {
+      const c = task.conversation;
+      const job = get(
+        db,
+        `SELECT j.cloud_started,j.final_started,j.tool_status FROM jobs j JOIN conversations c ON c.id=j.conversation_id
+ WHERE j.id=? AND j.conversation_id=? AND j.generation=? AND j.attempt=? AND j.status='running' AND j.local_only=0
+ AND c.generation=j.generation AND c.bot_id=? AND c.mode=? AND c.scope_id=? AND c.connection_id=?`,
+        task.id,
+        c.id,
+        c.generation,
+        task.attempt,
+        c.bot_id,
+        c.mode,
+        c.scope_id,
+        c.connection_id,
+      );
+      if (!job || (final ? !job.cloud_started || job.final_started || !job.tool_status || job.tool_status === "pending" : job.cloud_started)) {
         return undefined;
       }
       run(db, final ? "UPDATE jobs SET final_started=1 WHERE id=?" : "UPDATE jobs SET cloud_started=1 WHERE id=?", task.id);
@@ -95,6 +112,9 @@ export function aiStore(db: Database) {
     });
   }
   function settle(id: number, provider: string | null, cost: number | null, input: number | null, output: number | null) {
+    if ([cost, input, output].some((value) => value !== null && (!Number.isSafeInteger(value) || value < 0))) {
+      throw new Error("Invalid usage");
+    }
     run(db, "UPDATE ai_usage SET provider=?,cost=?,input=?,output=? WHERE id=? AND cost IS NULL", provider, cost, input, output, id);
   }
   function fallback(task: Task, now: number, media: string, id?: number) {
@@ -136,17 +156,28 @@ SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM jobs WHERE id=?) AND NOT EXISTS(SE
     return (
       run(
         db,
-        "UPDATE jobs SET tool=?,tool_status='pending',tool_time=? WHERE id=? AND generation=? AND attempt=? AND status='running' AND tool IS NULL",
+        `UPDATE jobs SET tool=?,tool_status='pending',tool_time=? WHERE id=? AND conversation_id=? AND generation=? AND attempt=? AND status='running' AND tool IS NULL
+ AND EXISTS(SELECT 1 FROM conversations c WHERE c.id=jobs.conversation_id AND c.generation=jobs.generation)`,
         name,
         Date.now(),
         task.id,
+        task.conversation.id,
         task.conversation.generation,
         task.attempt,
       ).changes === 1
     );
   }
   function endTool(task: Task, state: string, chars = 0) {
-    run(db, "UPDATE jobs SET tool_status=?, tool_chars=? WHERE id=? AND tool_status='pending'", state, chars, task.id);
+    run(
+      db,
+      "UPDATE jobs SET tool_status=?, tool_chars=? WHERE id=? AND conversation_id=? AND generation=? AND attempt=? AND tool_status='pending'",
+      state,
+      chars,
+      task.id,
+      task.conversation.id,
+      task.conversation.generation,
+      task.attempt,
+    );
   }
   function toolStats(bot: string, name: string) {
     return get(

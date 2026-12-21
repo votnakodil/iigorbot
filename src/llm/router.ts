@@ -13,6 +13,20 @@ import { calls, citedAnswer, containsIdentifiers, descriptions, execute, keyFile
 
 const api = "https://openrouter.ai/api/v1/";
 const usage = z.object({ cost: z.number().nonnegative().max(100).optional(), prompt_tokens: z.int().nonnegative(), completion_tokens: z.int().nonnegative() });
+const empty = z.literal("").nullish();
+const cloudMessage = z.strictObject({
+  role: z.literal("assistant").optional(),
+  content: z.string(),
+  refusal: empty,
+  reasoning: empty,
+  reasoning_content: empty,
+  reasoning_details: z.tuple([]).nullish(),
+  tool_calls: z.tuple([]).nullish(),
+  function_call: z.null().optional(),
+  annotations: z.tuple([]).nullish(),
+});
+const cloudChoice = z.object({ finish_reason: z.unknown().optional(), native_finish_reason: z.unknown().optional(), message: z.unknown().optional() });
+const refusal = z.object({ refusal: z.unknown().optional() });
 const invalid = () => new ProcessorFailure(JOB_ERROR.INVALID);
 const limit = (max: number) => z.coerce.number().int().positive().max(max).default(max);
 function responseFormat(plan: ReturnType<typeof decisionFor>, offered: Name[]) {
@@ -28,6 +42,7 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
   ai.status.deepl = !!deepKey;
   let health: { time: number; label: string } | undefined;
   ai.status.inspectTools = async (signal) => {
+    signal.throwIfAborted();
     if (health && Date.now() - health.time < 60000) {
       return health.label;
     }
@@ -36,12 +51,16 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
     if (config.tools.web_search.enabled) {
       try {
         const response = await fetch("http://iigorbot-search:8080/healthz", { signal: abort, redirect: "error" });
+        if (!response.ok) {
+          await response.body?.cancel();
+        }
         const ok = response.ok && (await readBytes(response, 128)).toString().trim() === "OK";
         labels.push(ok ? "SearXNG · доступен" : "SearXNG · недоступен");
       } catch {
         labels.push("SearXNG · нет связи");
       }
     }
+    signal.throwIfAborted();
     if (deepKey) {
       try {
         ai.status.quota = await quota(deepKey, abort);
@@ -50,6 +69,7 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
         labels.push("DeepL · квота недоступна");
       }
     }
+    signal.throwIfAborted();
     health = { time: Date.now(), label: labels.join("\n") };
     return health.label;
   };
@@ -75,6 +95,7 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
     ai.status.refresh = async (signal) => {
       const credits = await fetch(`${api}credits`, { signal: AbortSignal.any([signal, AbortSignal.timeout(3000)]), headers: { Authorization: `Bearer ${key}` }, redirect: "error" });
       if (!credits.ok) {
+        await credits.body?.cancel();
         throw invalid();
       }
       const data = z.object({ data: z.object({ total_credits: z.number(), total_usage: z.number() }) }).parse(JSON.parse((await readBytes(credits)).toString())).data;
@@ -85,6 +106,7 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
   }
   let observed: { at: number; summary: string } | undefined;
   ai.status.inspectMedia = async (signal) => {
+    signal.throwIfAborted();
     if (observed && Date.now() - observed.at < 15000) {
       return observed.summary;
     }
@@ -110,9 +132,8 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
     };
     const [vision, stt] = await Promise.all([probe(true), probe(false)]);
     const summary = `Vision (локально) · ${vision}\nSTT · ${stt}`;
-    if (!signal.aborted) {
-      observed = { at: Date.now(), summary };
-    }
+    signal.throwIfAborted();
+    observed = { at: Date.now(), summary };
     return summary;
   };
   const blocked = new Map<string, number>();
@@ -143,6 +164,7 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
         const read = mediaReader(config, limits, signal);
         if (task.type === JOB_TYPE.TRANSCRIBE) {
           const value = await read(task.audio);
+          check();
           if (!value.speech) {
             throw invalid();
           }
@@ -433,7 +455,8 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
             const raw = await readBytes(response);
             const data = JSON.parse(raw.toString() || "{}");
             const code = Number(data?.error?.code ?? response.status);
-            const choice = data?.choices?.[0];
+            const choices = z.array(z.unknown()).safeParse(data?.choices).data ?? [];
+            const choice = cloudChoice.safeParse(choices[0]).data;
             const counts = usage.safeParse(data?.usage).data;
             const cost = counts?.cost;
             ai.settle(
@@ -446,13 +469,18 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
             check();
             if (
               permanent ||
-              choice?.native_finish_reason === "content_filter" ||
-              choice?.finish_reason === "safety" ||
               code === 403 ||
               code === 451 ||
               data?.error?.metadata?.reasons ||
-              choice?.finish_reason === "content_filter" ||
-              choice?.message?.refusal
+              choices.some((raw) => {
+                const item = cloudChoice.safeParse(raw).data;
+                return (
+                  item?.native_finish_reason === "content_filter" ||
+                  item?.finish_reason === "safety" ||
+                  item?.finish_reason === "content_filter" ||
+                  Boolean(refusal.safeParse(item?.message).data?.refusal)
+                );
+              })
             ) {
               permanent = true;
               throw invalid();
@@ -463,10 +491,11 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
               delay = Math.max(delay, 300000);
             }
             abort.throwIfAborted();
-            if (!response.ok || data.error || data.model !== name || choice?.finish_reason !== "stop" || typeof choice.message.content !== "string") {
+            const message = cloudMessage.safeParse(choice?.message);
+            if (!response.ok || data.error || data.model !== name || choices.length !== 1 || choice?.finish_reason !== "stop" || !message.success) {
               throw invalid();
             }
-            const result = await parse(choice.message.content, true);
+            const result = await parse(message.data.content, true);
             if (!result) {
               continue;
             }
@@ -523,7 +552,11 @@ export function providers(config: AppConfig, ai: AIStore, env: NodeJS.ProcessEnv
           }
           try {
             const result = await fetch(props, { signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]), redirect: "error" });
-            if (!result.ok || JSON.parse((await readBytes(result, 1048576)).toString())?.modalities?.vision !== true) {
+            if (!result.ok) {
+              await result.body?.cancel();
+              throw invalid();
+            }
+            if (JSON.parse((await readBytes(result, 1048576)).toString())?.modalities?.vision !== true) {
               throw invalid();
             }
           } catch {

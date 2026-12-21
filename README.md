@@ -169,7 +169,7 @@ Recordings over 30 seconds are processed in consecutive 25-second windows under 
 
 ## Roadmap
 
-16/27 (59.26%)
+17/27 (62.96%)
 
 ### 01 · Foundation
 
@@ -198,7 +198,7 @@ Recordings over 30 seconds are processed in consecutive 25-second windows under 
 
 ### 04 · Testing
 
-- [ ] Unit and integration tests
+- [x] Unit and integration tests
 - [ ] All Telegram modes
 - [ ] Conversation closure and automated reply cancellation
 - [ ] Security, duplicate updates and data recovery

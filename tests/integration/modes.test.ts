@@ -363,3 +363,45 @@ test("single Gateway answers personal Inline placeholder after committing and ac
     expect(storage.history(conversation.id)).toHaveLength(1);
   }
 });
+
+test.each(["valid", "wrong-owner", "wrong-id", "disabled"])("verifies persisted Business rights before queue startup: %s", async (scenario) => {
+  const id = allow();
+  commit([connection(1, true, true), businessUpdate(2, 1)]);
+  const controller = new AbortController();
+  const getBusinessConnection = vi.fn(async () => ({
+    id: scenario === "wrong-id" ? "other" : "biz",
+    user: scenario === "wrong-owner" ? peer : owner,
+    is_enabled: scenario !== "disabled",
+    rights: { can_reply: true },
+  }));
+  let polls = 0;
+  const gateway = new TelegramGateway({
+    storage,
+    ownerId: "100",
+    now: () => now,
+    transport: {
+      getMe: async () => ({ id: 42, is_bot: true, first_name: "Mock", username: "mock_bot" }),
+      getUpdates: async () => {
+        if (++polls === 3) {
+          controller.abort();
+        }
+        return [];
+      },
+      getBusinessConnection,
+    },
+  });
+  if (scenario.startsWith("wrong")) {
+    await expect(gateway.run(controller.signal)).rejects.toThrow("business access not verified");
+  } else {
+    await gateway.run(controller.signal);
+    expect(storage.getJob(JSON.stringify([id, "1"]))?.status).toBe(scenario === "disabled" ? "cancelled" : "queued");
+  }
+  expect(getBusinessConnection).toHaveBeenCalledOnce();
+});
+
+test("Business verification transport passes the exact connection identifier", async () => {
+  const fetch = vi.fn(async (_url: string | URL, _options: unknown) => Response.json({ ok: true, result: { id: "biz", user: owner, is_enabled: true } }));
+  const transport = createTelegramTransport("42:synthetic", fetch);
+  expect(await transport.getBusinessConnection("biz", signal)).toMatchObject({ id: "biz" });
+  expect(String(fetch.mock.calls[0]?.[0])).toContain("getBusinessConnection");
+});

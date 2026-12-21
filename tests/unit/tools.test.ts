@@ -223,3 +223,55 @@ test("keeps supplied API names readable without trusting arbitrary hosts", () =>
   expect(result).toContain("fs.\u200breadFile()");
   expect(result).not.toContain("Fake.org");
 });
+
+test.each(["token", "password", "auth", "session", "key", "signature"])("never skips sensitive query parameter %s after tracking removal", (key) => {
+  const url = `https://example.org/?utm_source=ref&${key}=synthetic`;
+  expect(() => pageURL(url)).toThrow("private");
+  expect(privateLink(url)).toBe(true);
+});
+
+test("removes adjacent tracking parameters without losing ordinary query fields", () => {
+  expect(pageURL("https://example.org/?utm_source=a&utm_medium=b&fbclid=c&q=swift").href).toBe("https://example.org/?q=swift");
+});
+
+test.each(["success", "dns-error", "cancel"])("releases DNS cancellation handler on %s", async (scenario) => {
+  const lookup = vi.fn();
+  const get = vi.fn();
+  vi.resetModules();
+  vi.doMock("node:dns/promises", () => ({ lookup }));
+  vi.doMock("node:https", () => ({ get }));
+  const controller = new AbortController();
+  const add = vi.spyOn(AbortSignal.prototype, "addEventListener");
+  const remove = vi.spyOn(AbortSignal.prototype, "removeEventListener");
+  try {
+    const reader = await import("../../src/llm/reader.ts");
+    const pending = Promise.withResolvers<unknown>();
+    lookup.mockReturnValueOnce(pending.promise);
+    get.mockImplementation((_url, _options, done) => {
+      done(response("ok", { "content-type": "text/plain" }));
+      return { on: vi.fn() };
+    });
+    const running = reader.readPage(page, controller.signal);
+    const result = scenario === "success" ? expect(running).resolves.toMatchObject([{ text: "ok" }]) : expect(running).rejects.toThrow();
+    if (scenario === "cancel") {
+      controller.abort();
+    } else if (scenario === "dns-error") {
+      pending.reject(Error("dns error"));
+    } else {
+      pending.resolve([{ address: "93.184.216.34", family: 4 }]);
+    }
+    await result;
+    const handler = add.mock.calls.find((call) => call[0] === "abort")?.[1];
+    expect(handler).toBeDefined();
+    expect(remove.mock.calls.some((call) => call[0] === "abort" && call[1] === handler)).toBe(true);
+    if (scenario !== "success") {
+      expect(get).not.toHaveBeenCalled();
+    }
+  } finally {
+    add.mockRestore();
+    remove.mockRestore();
+    vi.doUnmock("node:dns/promises");
+    vi.doUnmock("node:https");
+    vi.resetModules();
+  }
+});

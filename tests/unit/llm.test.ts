@@ -218,3 +218,32 @@ test("technical examples stay inert across the client and processor", async () =
   expect(validateResult(task, output).actions).toEqual([{ destination: conversation, content: text }]);
   expect(request).toHaveBeenCalledOnce();
 });
+
+test("releases each response reader after success, limit and stream failure", async () => {
+  const { readBytes } = await import("../../src/llm/client.ts");
+  const success = new Response("ok");
+  expect((await readBytes(success)).toString()).toBe("ok");
+  expect(success.body?.locked).toBe(false);
+  const oversized = new Response("long");
+  await expect(readBytes(oversized, 2)).rejects.toMatchObject({ code: JOB_ERROR.OUTPUT });
+  expect(oversized.body?.locked).toBe(false);
+  const broken = new Response(
+    new ReadableStream({
+      start(controller) {
+        controller.error(new Error("broken stream"));
+      },
+    }),
+  );
+  await expect(readBytes(broken)).rejects.toThrow("broken stream");
+  expect(broken.body?.locked).toBe(false);
+});
+
+test.each(["/apply-template", "/tokenize"])("cancels rejected tokenization response %s", async (path) => {
+  const { countLocal } = await import("../../src/llm/client.ts");
+  const cancel = vi.fn();
+  const failure = new Response(new ReadableStream({ cancel }), { status: 503 });
+  vi.stubGlobal("fetch", request);
+  request.mockImplementation(async (url) => (new URL(String(url)).pathname === path ? failure : Response.json({ prompt: "prompt" })));
+  await expect(countLocal(config.apiUrl, [...messages], controller.signal)).rejects.toMatchObject({ code: JOB_ERROR.INVALID });
+  expect(cancel).toHaveBeenCalledOnce();
+});

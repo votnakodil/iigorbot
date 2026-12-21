@@ -35,7 +35,7 @@ export function pageURL(raw: string) {
     throw Error("address");
   }
   url.hash = "";
-  for (const k of url.searchParams.keys()) {
+  for (const k of [...url.searchParams.keys()]) {
     if (/token|password|secret|signature|key|auth|session/i.test(k)) {
       throw Error("private");
     }
@@ -133,13 +133,11 @@ export function extract(html: string) {
   return (article.join("").trim() || all.join("").trim()).replace(/\n\s*\n+/g, "\n\n").slice(0, 6000);
 }
 async function request(url: URL, signal: AbortSignal) {
-  const pending = lookup(url.hostname.replace(/^\[|\]$/g, ""), { all: true });
-  const addresses = await Promise.race([
-    pending,
-    new Promise<never>((_, reject) => {
-      signal.addEventListener("abort", () => reject(Error("abort")), { once: true });
-    }),
-  ]);
+  signal.throwIfAborted();
+  const cancelled = Promise.withResolvers<never>();
+  const abort = () => cancelled.reject(signal.reason);
+  signal.addEventListener("abort", abort, { once: true });
+  const addresses = await Promise.race([lookup(url.hostname.replace(/^\[|\]$/g, ""), { all: true }), cancelled.promise]).finally(() => signal.removeEventListener("abort", abort));
   const first = addresses[0];
   if (!first || !addresses.every((a) => publicAddress(a.address))) {
     throw Error("dns");

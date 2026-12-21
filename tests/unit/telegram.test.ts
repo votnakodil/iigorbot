@@ -308,3 +308,87 @@ test("rejects invalid administrative destinations before opening a connection", 
   await expect(transport.sendMessage({ mode: "business", chatId: "100", connectionId: "" }, "text", abort.signal)).rejects.toThrow();
   expect(fetch).not.toHaveBeenCalled();
 });
+
+test("does not start a second Gateway for the same bot identity", async () => {
+  const ready = Promise.withResolvers<void>();
+  const stop = Promise.withResolvers<unknown>();
+  const transport: TelegramTransport = {
+    getMe: async () => me,
+    getUpdates: async () => {
+      ready.resolve();
+      return stop.promise;
+    },
+  };
+  const first = new TelegramGateway({ storage, transport, ownerId: "100" });
+  const running = first.run(abort.signal);
+  await ready.promise;
+  try {
+    await expect(gateway([]).run(new AbortController().signal)).rejects.toThrow("poller already active");
+    expect(calls).toEqual([]);
+  } finally {
+    abort.abort();
+    stop.resolve([]);
+    await running;
+  }
+  abort = new AbortController();
+  await expect(gateway([]).run(abort.signal)).resolves.toBeUndefined();
+});
+
+test("cannot poll after the clock moved backwards from a committed cursor", async () => {
+  await gateway([[message(1, 1)]]).run(abort.signal);
+  abort = new AbortController();
+  calls = [];
+  clock--;
+  await expect(gateway([]).run(abort.signal)).rejects.toThrow("clock moved backwards");
+  expect(calls).toEqual([]);
+  expect(storage.getCursor("42")?.last_committed_offset).toBe("2");
+});
+
+test("recomputes offset after retry crosses the recovery period", async () => {
+  await gateway([[message(100, 1)]]).run(abort.signal);
+  abort = new AbortController();
+  clock += 5 * DAY_MS - 100;
+  calls = [];
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValue(0);
+  const transport: TelegramTransport = {
+    getMe: async () => me,
+    getUpdates: async (req) => {
+      calls.push(req);
+      if (calls.length === 1) {
+        throw new HttpError("temporary", new Error());
+      }
+      abort.abort();
+      return [];
+    },
+  };
+  const running = new TelegramGateway({ storage, transport, ownerId: "100", now: () => clock }).run(abort.signal);
+  await vi.advanceTimersByTimeAsync(0);
+  clock += 250;
+  await vi.advanceTimersByTimeAsync(250);
+  await running;
+  expect(calls.map((c) => c.offset)).toEqual([101, undefined]);
+  expect(storage.getCursor("42")?.last_committed_offset).toBe("101");
+});
+
+test("rejects out-of-range reaction chats and whitespace Business connections before HTTP", async () => {
+  const fetch = vi.fn(async () => Response.json({ ok: true, result: true }));
+  const transport = createTelegramTransport("42:synthetic", fetch);
+  expect(await transport.setMessageReaction({ mode: "ordinary", chatId: "9007199254740993", messageId: "1" }, "👍", abort.signal)).toBe(false);
+  await expect(transport.sendMessage({ mode: "business", chatId: "100", connectionId: "  " }, "text", abort.signal)).rejects.toThrow();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+test.each([400, 408, 429, 500])("classifies edit and reaction transport failures %i", async (code) => {
+  const fetch = vi.fn(async () => Response.json({ ok: false, error_code: code, description: "private detail", parameters: { retry_after: 3 } }));
+  const transport = createTelegramTransport("42:synthetic", fetch);
+  const edit = transport.editInlineMessage("inline", "text", abort.signal);
+  await expect(edit).rejects.toMatchObject(code === 400 ? { code: "outbound operation refused" } : code === 429 ? { retryMs: 3000 } : { code: "outbound operation failed or uncertain" });
+  const dest = { mode: "ordinary", chatId: "100", messageId: "1" } as const;
+  if (code === 400) {
+    expect(await transport.setMessageReaction(dest, "👍", abort.signal)).toBe(false);
+  } else {
+    await expect(transport.setMessageReaction(dest, "👍", abort.signal)).rejects.not.toThrow("private detail");
+  }
+  expect(fetch).toHaveBeenCalledTimes(2);
+});

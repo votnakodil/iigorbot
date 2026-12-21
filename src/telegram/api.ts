@@ -93,7 +93,7 @@ export function createTelegramTransport(token: string, fetchOverride?: (url: str
           throw new TelegramFailure("invalid private chat");
         }
         if (destination.mode === CONVERSATION_MODE.BUSINESS) {
-          if (!destination.connectionId) {
+          if (!destination.connectionId.trim()) {
             throw new TelegramFailure("missing business connection");
           }
           return api.sendMessage(destination.chatId, MESSAGE.BUSINESS_PREFIX + text, { business_connection_id: destination.connectionId }, inner);
@@ -120,7 +120,7 @@ export function createTelegramTransport(token: string, fetchOverride?: (url: str
         return false;
       }
       const id = Number(destination.messageId);
-      if (!POSITIVE_ID.test(destination.chatId) || !Number.isSafeInteger(id) || id <= 0 || String(id) !== destination.messageId) {
+      if (!validChatId(destination.chatId) || !Number.isSafeInteger(id) || id <= 0 || String(id) !== destination.messageId) {
         return false;
       }
       try {

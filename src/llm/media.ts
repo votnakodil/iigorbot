@@ -28,6 +28,7 @@ async function download(token: string, media: Attachment, max: number, signal: A
   const api = "https://api.telegram.org/";
   const result = await fetch(`${api}bot${token}/getFile`, { method: "POST", body: new URLSearchParams({ file_id: media.file_id }), redirect: "error", signal });
   if (!result.ok) {
+    await result.body?.cancel();
     invalid();
   }
   const { file_path, file_size } = file.parse(JSON.parse((await readBytes(result)).toString())).result;
@@ -36,6 +37,7 @@ async function download(token: string, media: Attachment, max: number, signal: A
   }
   const response = await fetch(`${api}file/bot${token}/${file_path}`, { signal, redirect: "error" });
   if (!response.ok) {
+    await response.body?.cancel();
     invalid();
   }
   const bytes = await readBytes(response, max);
@@ -65,8 +67,12 @@ function execute(fd: number, probe: boolean, args: string[], signal: AbortSignal
         chunks.push(data);
       }
     });
-    child.on("error", () => reject(new Error("media process")));
-    child.on("close", (code) => (code === 0 && total > 0 && total <= max ? resolve(Buffer.concat(chunks)) : reject(new Error("media decode"))));
+    let failed = false;
+    child.on("error", () => {
+      failed = true;
+    });
+    // Node emits close after error/exit. Do not release the file or the media slot while a child can still be running.
+    child.on("close", (code) => (!failed && code === 0 && total > 0 && total <= max ? resolve(Buffer.concat(chunks)) : reject(new Error(failed ? "media process" : "media decode"))));
   });
 }
 async function transcribe(stt: AppConfig["stt"], data: Buffer, signal: AbortSignal) {
@@ -82,6 +88,7 @@ async function transcribe(stt: AppConfig["stt"], data: Buffer, signal: AbortSign
   }
   const response = await fetch(url, { method: "POST", body, redirect: "error", signal });
   if (!response.ok) {
+    await response.body?.cancel();
     invalid();
   }
   return z.object({ text: z.string().trim().max(16000) }).parse(JSON.parse((await readBytes(response)).toString())).text;

@@ -66,19 +66,23 @@ export async function readBytes(response: Response, max = 64 * 1024) {
   }
   const chunks: Uint8Array[] = [];
   let size = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      size += value.length;
+      if (size > max) {
+        await reader.cancel();
+        throw new ProcessorFailure(JOB_ERROR.OUTPUT);
+      }
+      chunks.push(value);
     }
-    size += value.length;
-    if (size > max) {
-      await reader.cancel();
-      throw new ProcessorFailure(JOB_ERROR.OUTPUT);
-    }
-    chunks.push(value);
+    return Buffer.concat(chunks);
+  } finally {
+    reader.releaseLock();
   }
-  return Buffer.concat(chunks);
 }
 
 export async function countLocal(apiUrl: string, messages: Message[], signal: AbortSignal) {
@@ -87,6 +91,7 @@ export async function countLocal(apiUrl: string, messages: Message[], signal: Ab
   async function post(path: string, body: object) {
     const response = await send(new URL(path, url), body, abort);
     if (!response.ok) {
+      await response.body?.cancel();
       throw new ProcessorFailure(JOB_ERROR.INVALID);
     }
     return JSON.parse((await readBytes(response, 4 * 1024 * 1024)).toString());

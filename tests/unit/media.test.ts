@@ -28,6 +28,7 @@ function fixture(format: string, failure = "", speech = "Казань", language
       if (failure === "cancel") {
         controller.abort();
         child.emit("error", new Error());
+        child.emit("close", null);
         return;
       }
       const probe = executable.endsWith("probe");
@@ -150,4 +151,57 @@ test("samples short scenes on both sides of the midpoint and caps long clips", (
   expect(planMedia(sample("mov,mp4,m4a,3gp,3g2,mj2", 1), limits).times).toEqual([0.5]);
   expect(planMedia(sample("mov,mp4,m4a,3gp,3g2,mj2", 2), limits).times).toEqual([0.5, 1.5]);
   expect(planMedia(sample("mov,mp4,m4a,3gp,3g2,mj2", 120), limits).times).toEqual([15, 45, 75, 105]);
+});
+
+test.each(["file", "download", "stt"])("cancels the unused response body on %s HTTP failure", async (stage) => {
+  const read = fixture("wav");
+  const cancel = vi.fn();
+  const bad = new Response(new ReadableStream({ cancel }), { status: 503 });
+  request.mockReset();
+  request.mockResolvedValueOnce(stage === "file" ? bad : Response.json({ ok: true, result: { file_path: "a/name", file_size: 3 } }));
+  if (stage !== "file") {
+    request.mockResolvedValueOnce(stage === "download" ? bad : new Response("abc"));
+  }
+  if (stage === "stt") {
+    request.mockResolvedValueOnce(bad);
+  }
+  await expect(read({ kind: "voice", file_id: "test" })).rejects.toThrow();
+  expect(cancel).toHaveBeenCalledOnce();
+});
+
+test("rejects declared oversized attachments before getFile and stops after oversized metadata", async () => {
+  const read = fixture("wav");
+  await expect(read({ kind: "voice", file_id: "declared", file_size: limits.bytes + 1 })).rejects.toThrow();
+  expect(request).not.toHaveBeenCalled();
+  request.mockReset();
+  request.mockResolvedValueOnce(Response.json({ ok: true, result: { file_path: "a/name", file_size: limits.bytes + 1 } }));
+  await expect(read({ kind: "voice", file_id: "metadata" })).rejects.toThrow();
+  expect(request).toHaveBeenCalledOnce();
+  expect(spawn).not.toHaveBeenCalled();
+});
+
+test("rejects child errors only after the close event, keeping the media slot and descriptor until then", async () => {
+  const { decode } = await import("../../src/llm/media.ts");
+  const { fstatSync } = await import("node:fs");
+  const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), kill: vi.fn() });
+  const started = Promise.withResolvers<number>();
+  spawn.mockImplementation((_exe, _args, options) => {
+    started.resolve(options.stdio[3]);
+    return child;
+  });
+  const controller = new AbortController();
+  const operation = decode(Buffer.from("synthetic"), config.stt, limits, controller.signal);
+  let settled = false;
+  const observed = operation.catch(() => {
+    settled = true;
+  });
+  const fd = await started.promise;
+  child.emit("error", Error("synthetic child abort"));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(settled).toBe(false);
+  expect(fstatSync(fd).isFile()).toBe(true);
+  child.emit("close", null);
+  await observed;
+  expect(settled).toBe(true);
+  expect(() => fstatSync(fd)).toThrow();
 });
