@@ -3,6 +3,7 @@ import { get as http, type IncomingMessage } from "node:http";
 import { get as https } from "node:https";
 import { isIP } from "node:net";
 import { networkInterfaces } from "node:os";
+import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
 import { Parser } from "htmlparser2";
 import ip from "ipaddr.js";
 
@@ -43,6 +44,32 @@ export function pageURL(raw: string) {
     }
   }
   return url;
+}
+export function privateLink(text: string) {
+  for (const [raw] of text.matchAll(/https?:\/\/[^\s"'<>]+/giu)) {
+    try {
+      pageURL(raw);
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+function decode(data: Buffer, encoding = "identity") {
+  const options = { maxOutputLength: 1048576 };
+  switch (encoding.toLowerCase()) {
+    case "identity":
+      return data;
+    case "gzip":
+      return gunzipSync(data, options);
+    case "deflate":
+      return inflateSync(data, options);
+    case "br":
+      return brotliDecompressSync(data, options);
+    default:
+      throw Error("encoding");
+  }
 }
 export function extract(html: string) {
   const skip = new Set(["script", "style", "nav", "header", "footer", "form", "aside", "noscript", "svg", "template", "iframe"]);
@@ -127,7 +154,7 @@ async function request(url: URL, signal: AbortSignal) {
         agent: false,
         family: first.family,
         lookup: (_host, _options, callback) => callback(null, first.address, first.family),
-        headers: { Accept: "text/html, text/plain", "Accept-Encoding": "identity", "User-Agent": "iigorbot/1.0" },
+        headers: { Accept: "text/html, text/plain", "Accept-Encoding": "gzip, deflate, br", "User-Agent": "iigorbot/1.0" },
       },
       resolve,
     ).on("error", reject);
@@ -151,7 +178,7 @@ export async function readPage(raw: string, signal: AbortSignal, load = request)
           continue;
         }
         const type = res.headers["content-type"]?.split(";")[0]?.toLowerCase().trim();
-        if (status !== 200 || (type !== "text/html" && type !== "text/plain") || (res.headers["content-encoding"] ?? "identity") !== "identity") {
+        if (status !== 200 || (type !== "text/html" && type !== "text/plain")) {
           throw Error("format");
         }
         const chunks: Buffer[] = [];
@@ -164,7 +191,7 @@ export async function readPage(raw: string, signal: AbortSignal, load = request)
           }
           chunks.push(chunk);
         }
-        const body = Buffer.concat(chunks).toString();
+        const body = decode(Buffer.concat(chunks), res.headers["content-encoding"]).toString();
         const text = type === "text/html" ? extract(body) : body.trim().slice(0, 6000);
         if (!text) {
           throw Error("empty");

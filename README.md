@@ -58,8 +58,8 @@ A modular TypeScript monolith with dedicated local AI and speech recognition ser
 | --- | --- |
 | `reply` | Send one or more short messages |
 | `react` | Add a contextual emoji reaction where supported |
-| `ignore` | End the exchange without a reply |
-| `handoff` | Return control to the owner |
+| `none` | End the exchange without a reply |
+| `handoff` | Disable automatic Business replies for this chat and notify the owner |
 
 The assistant respects conversational context, avoids unnecessary replies and does not invent personal facts. Automated Business replies are explicitly identified.
 
@@ -114,7 +114,7 @@ A manual takeover or a recognized edit starts a new context. A normal farewell p
 
 An explicit reply selects an attachment. A short follow-up with a visual cue may reuse one photo from the last two exchanges within five minutes. Video frames are samples. Missing material can limit the answer.
 
-`AI_TIMEOUT_MS` defaults to 300000 ms per provider. AUTO can use two consecutive deadlines. `PROCESSOR_TIMEOUT_MS` adds time for preparation. Set `AI_TIMEOUT_MS` explicitly when upgrading an older `.env`.
+Each generation has its own `AI_TIMEOUT_MS` (300000 ms by default). The job deadline and lease include preparation, up to three generations in AUTO and 12 seconds for a tool.
 
 ## Project Structure
 
@@ -155,13 +155,21 @@ iigorbot/
 
 DeepSeek and Qwen choose an action in the normal structured response. Each turn allows one tool. After search or page reading, the model receives bounded excerpts and produces a final answer. The application adds source links. Web data may be incomplete or stale.
 
-Self-hosted SearXNG needs no search key and forwards query terms to external engines. The reader accepts public HTTP(S) pages without JavaScript, compression or authentication. DeepL receives selected text when a server key is configured. Otherwise the model handles translation. Cloud processing of free search results consumes tokens.
+Self-hosted SearXNG needs no search key and forwards query terms to external engines. The reader accepts public HTTP(S) pages without JavaScript or authentication. It supports gzip, deflate and Brotli with a 1 MiB limit before and after decompression. DeepL receives selected text when a server key is configured. Otherwise the model handles translation. Cloud processing of free search results consumes tokens.
 
 The Tools menu separates chat permissions from LOCAL access. Only ordinary cloud conversations allow external tools by default. Review saved permissions after migration. Business, Inline and local inference require explicit access.
 
+### AI evaluation · 03.6
+
+For an explicit request to stop contact, `handoff` persists `allow_auto=false`. The owner can re-enable replies in chat settings. Manual pauses still expire. The owner notice identifies the chat without quoting its contents. Uncertain deliveries are never retried.
+
+Intent detection, search selection and small text recognition can fail. Quotes and forwards receive additional checks. External tools are unavailable for requests containing chat or owner ID fields. Verify primary sources and any proposed commitments. At a 4 GiB memory limit the local model showed memory pressure. Run heavy workloads sequentially.
+
+Recordings over 30 seconds are processed in consecutive 25-second windows under a shared STT deadline. Words can be lost at boundaries. Clips of at least two seconds are sampled at two to four points. Identical adjacent frames are removed. Test local model memory separately before concurrent workloads.
+
 ## Roadmap
 
-15/27 (55.56%)
+16/27 (59.26%)
 
 ### 01 · Foundation
 
@@ -186,7 +194,7 @@ The Tools menu separates chat permissions from LOCAL access. Only ordinary cloud
 - [x] Conversation context and memory isolation
 - [x] Local image understanding and voice transcription with GigaAM and Whisper
 - [x] SearXNG, Web Reader and optional DeepL adapter (live key pending)
-- [ ] Response quality, Russian STT, vision and resource limits
+- [x] Response quality, Russian STT, vision and resource limits
 
 ### 04 · Testing
 

@@ -1,7 +1,8 @@
 import type { IncomingMessage } from "node:http";
 import { Readable } from "node:stream";
+import { brotliCompressSync, deflateSync, gzipSync } from "node:zlib";
 import { afterEach, expect, test, vi } from "vitest";
-import { extract, pageURL, readPage } from "../../src/llm/reader.ts";
+import { extract, pageURL, privateLink, readPage } from "../../src/llm/reader.ts";
 import { citedAnswer, execute, permitted, proposal, quota, results, translate } from "../../src/llm/tools.ts";
 
 const signal = new AbortController().signal;
@@ -44,7 +45,7 @@ test("extracts article, preformatted code and cells", () => {
   expect(value).toContain("1\t2");
   expect(value).not.toMatch(/bad|outside|ad/);
 });
-function response(body: string, headers: Record<string, string>, statusCode = 200) {
+function response(body: string | Buffer, headers: Record<string, string>, statusCode = 200) {
   return Object.assign(Readable.from([Buffer.from(body)]), { statusCode, headers }) as unknown as IncomingMessage;
 }
 const page = "https://example.org/";
@@ -167,4 +168,58 @@ test("canonicalizes a model-added trailing slash to the real source", () => {
 
 test("filters leaked schema labels and maps a bare path to its original source", () => {
   expect(citedAnswer([":] Docs example.org/docs", "reactions"], [{ url: `${page}docs`, title: "Reference", text: "" }])).toBe(`Docs ${page}docs`);
+});
+
+test.each([
+  ["gzip", gzipSync],
+  ["br", brotliCompressSync],
+  ["deflate", deflateSync],
+] as const)("bounds decoded %s pages independently of wire size", async (encoding, encode) => {
+  const load = async (body: string) => response(encode(body), { "content-type": "text/html", "content-encoding": encoding });
+  await expect(readPage(page, signal, () => load("<main>Документация</main>"))).resolves.toMatchObject([{ text: "Документация" }]);
+  await expect(readPage(page, signal, () => load("x".repeat(1048577)))).rejects.toThrow();
+});
+test("rejects unknown response encodings", async () => {
+  await expect(readPage(page, signal, async () => response("ok", { "content-type": "text/plain", "content-encoding": "custom" }))).rejects.toThrow();
+});
+test.each(["http://localhost/", "https://admin.internal/test", "http://10.0.0.2", "http://[::1]", "https://example.org/a?token=private", "https://user:pass@example.org"])(
+  "blocks private URLs even after public URLs: %s",
+  (url) => {
+    expect(privateLink(`Open https://example.org and ${url}`)).toBe(true);
+    expect(privateLink("Open https://example.org/docs")).toBe(false);
+  },
+);
+
+test("one untrusted site cannot occupy all reader capacity", async () => {
+  let release = () => {};
+  const barrier = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const load = async () => {
+    await barrier;
+    return response("ok", { "content-type": "text/plain" });
+  };
+  const reads = [readPage(page, signal, load), readPage(page, signal, load)];
+  await expect(readPage(page, signal, load)).rejects.toThrow("busy");
+  release();
+  await Promise.all(reads);
+  await expect(readPage(page, signal, load)).resolves.toMatchObject([{ text: "ok" }]);
+});
+test("search keeps only the first five distinct public sources", () => {
+  const hits = Array.from({ length: 8 }, (_, n) => ({ url: page + n, title: String(n) }));
+  expect(results({ results: hits }).map((x) => x.title)).toEqual(["0", "1", "2", "3", "4"]);
+});
+test("translation never sends empty text or more than 50 chunks", async () => {
+  const request = vi.fn();
+  vi.stubGlobal("fetch", request);
+  for (const text of ["https://example.org/", Array(51).fill("abc").join("\n")]) {
+    await expect(translate("fixture", text, "ES", signal)).rejects.toThrow("parts");
+  }
+  expect(request).not.toHaveBeenCalled();
+});
+
+test("keeps supplied API names readable without trusting arbitrary hosts", () => {
+  const result = citedAnswer(["fs.readFile() and Fake.org"], [{ url: page, title: "docs", text: "docs" }], "How to use fs.readFile?");
+  expect(result).toContain("fs.\u200breadFile()");
+  expect(result).not.toContain("Fake.org");
 });

@@ -12,6 +12,30 @@ const storage = Storage.open(path);
 const now = 1_700_000_000_000;
 const owner = { id: 100, is_bot: false };
 const chat = { id: owner.id, type: "private" };
+if (point.startsWith("handoff-")) {
+  const identity = { bot_id: "42", mode: "business", connection_id: "biz", scope_id: "200" } as const;
+  const c = storage.createConversation(identity, now);
+  storage.saveSettings({ conversation_id: c.id, allow_auto: true, owner_pause: false, tool_policy: DEFAULT_POLICY.tools, style: {}, retention: {} });
+  const updates = [
+    { update_id: 1, business_connection: { id: "biz", user: owner, is_enabled: true, rights: { can_reply: true } } },
+    {
+      update_id: 2,
+      business_message: { business_connection_id: "biz", message_id: 1, from: { id: 200, is_bot: false }, chat: { id: 200, type: "private" }, date: now / 1000, text: "Stop messaging me" },
+    },
+  ];
+  storage.commitUpdates("42", undefined, normalizeBatch(updates, "42", "100", now), now);
+  const queue = storage.queue({ botId: "42", ownerId: "100", types: [JOB_TYPE.BUSINESS], policy: DEFAULT_POLICY });
+  const t = queue.reserve(now + 1000, []).task;
+  if (!t) {
+    throw Error("Missing business job");
+  }
+  queue.complete(t, validateResult(t, { kind: "handoff" }), now + 1000);
+  crash("handoff-pending");
+  if (queue.notifications.take(now + 1000, []).notice) {
+    crash("handoff-sending");
+  }
+  throw Error("Missing handoff");
+}
 const updates = [1, 2].map((id) => ({ update_id: id, message: { message_id: id, from: owner, chat, date: now / 1000, text: "input" } }));
 storage.commitUpdates("42", undefined, normalizeBatch(updates, "42", "100", now), now);
 const queue = storage.queue({ botId: "42", ownerId: "100", types: [JOB_TYPE.ORDINARY], policy: DEFAULT_POLICY });

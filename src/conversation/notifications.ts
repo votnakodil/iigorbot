@@ -8,7 +8,7 @@ const receipt = zod.object({ message_id: zod.int().positive(), chat: zod.object(
 
 export async function notify(notice: Notification, transport: TelegramTransport, signal: AbortSignal): Promise<NoticeResult> {
   const { reason, count, target } = notice;
-  const text = errorMessage(reason, count);
+  const text = errorMessage(reason, count) + (notice.peer ? ` №${notice.peer}` : "");
   try {
     if (reason === NOTICE.INLINE) {
       const edited = await transport.editInlineMessage?.(target, text, signal);

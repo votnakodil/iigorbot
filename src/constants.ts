@@ -68,4 +68,4 @@ export const JOB_ERROR = {
 export const PROCESSOR_TIMEOUT_MS = 5 * MINUTE_MS;
 export const RETRY_DELAYS = [2 * SECOND_MS, 8 * SECOND_MS];
 export const MAX_ATTEMPTS = RETRY_DELAYS.length + 1;
-export const NOTICE = { REQUEST: "request", INLINE: "inline", BUSINESS: "business", PARTIAL: "partial", UNKNOWN: "unknown", REFUSED: "refused" } as const;
+export const NOTICE = { HANDOFF: "handoff", REQUEST: "request", INLINE: "inline", BUSINESS: "business", PARTIAL: "partial", UNKNOWN: "unknown", REFUSED: "refused" } as const;

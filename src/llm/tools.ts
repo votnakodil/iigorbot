@@ -88,9 +88,14 @@ export async function translate(key: string, input: string, target: string, sign
   let n = 0;
   return parts.map((s, i) => (i % 2 === 0 && s.trim() ? translations[n++]?.text : s)).join("");
 }
+// Discuss API fields normally, but never pass identifier-bearing requests to an external tool.
+export function containsIdentifiers(text: string) {
+  return /\b(?:owner|conversation|chat|bot|business_connection|inline_message|message|user|file|update|job)_id\b/iu.test(text);
+}
+
 export function permitted(call: Call, input: string, visual: boolean) {
   const value = call.kind === "web_search" ? call.query : call.kind === "read_page" ? call.url : call.text;
-  if (/@|(?:\d[\s()+-]*){7}|(?:password|пароль|secret|token|api[_-]?key|sk-or-|bearer)|[a-zA-Z\d_-]{32,}/iu.test(value)) {
+  if (containsIdentifiers(input) || containsIdentifiers(value) || /@|(?:\d[\s()+-]*){7}|(?:password|пароль|secret|token|api[_-]?key|sk-or-|bearer)|[a-zA-Z\d_-]{32,}/iu.test(value)) {
     return false;
   }
   if (call.kind === "read_page") {
@@ -116,7 +121,7 @@ export async function execute(call: Call, key: string, signal: AbortSignal) {
   return results(await json("http://iigorbot-search:8080/search", signal, { method: "POST", body }));
 }
 
-export function citedAnswer(texts: string[], sources: Source[]) {
+export function citedAnswer(texts: string[], sources: Source[], input = "") {
   if (!sources.length) {
     return "Не удалось проверить информацию в интернете.";
   }
@@ -129,6 +134,10 @@ export function citedAnswer(texts: string[], sources: Source[]) {
     .replace(/(?:https?:\/\/|www\.)\S+|[\p{L}\d-]+(?:\.[\p{L}-]{2,})+(?:\/\S*)?/giu, (match) => {
       if (hosts.has(match)) {
         return match;
+      }
+      // Keep user-supplied API names readable without turning unverified domains into links.
+      if (input.includes(match) && /^[a-zA-Z_]+\.[a-zA-Z_]+$/.test(match) && /[A-Z]/.test(match)) {
+        return match.replace(".", ".\u200b");
       }
       if (/^[\w-]+\.js$/i.test(match)) {
         return match;

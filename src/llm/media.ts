@@ -80,11 +80,45 @@ async function transcribe(stt: AppConfig["stt"], data: Buffer, signal: AbortSign
   if (stt.language !== "auto") {
     body.set("language", stt.language);
   }
-  const response = await fetch(url, { method: "POST", body, redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(stt.timeoutMs)]) });
+  const response = await fetch(url, { method: "POST", body, redirect: "error", signal });
   if (!response.ok) {
     invalid();
   }
-  return z.object({ text: z.string().trim().min(1).max(16000) }).parse(JSON.parse((await readBytes(response)).toString())).text;
+  return z.object({ text: z.string().trim().max(16000) }).parse(JSON.parse((await readBytes(response)).toString())).text;
+}
+// PCM signed 16-bit mono at 16 kHz. Each request needs a standalone WAV.
+function audioWave(samples: Buffer) {
+  const header = Buffer.alloc(44);
+  header.write("RIFF");
+  header.writeUInt32LE(36 + samples.length, 4);
+  header.write("WAVEfmt ", 8);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(16000, 24);
+  header.writeUInt32LE(32000, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(samples.length, 40);
+  return Buffer.concat([header, samples]);
+}
+export async function recognizeAudio(stt: AppConfig["stt"], pcm: Buffer, signal: AbortSignal) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(stt.timeoutMs)]);
+  if (!pcm.length || pcm.length % 2) {
+    invalid();
+  }
+  const segments: string[] = [];
+  const size = pcm.length <= 30 * 32000 ? pcm.length : 25 * 32000;
+  for (let start = 0; start < pcm.length; start += size) {
+    deadline.throwIfAborted();
+    const text = await transcribe(stt, audioWave(pcm.subarray(start, start + size)), deadline);
+    deadline.throwIfAborted();
+    if (text) {
+      segments.push(text);
+    }
+  }
+  return z.string().min(1).max(16000).parse(segments.join(" "));
 }
 export function planMedia(value: unknown, limits: MediaLimits) {
   const { streams, format } = metadata.parse(value);
@@ -101,7 +135,7 @@ export function planMedia(value: unknown, limits: MediaLimits) {
   if (!image && !format.format_name.split(",").some((name) => formats.split(",").includes(name))) {
     invalid();
   }
-  const count = video ? (image ? 1 : Math.min(4, Math.ceil(duration / 8))) : 0;
+  const count = video ? (image ? 1 : Math.min(4, Math.max(duration >= 2 ? 2 : 1, Math.ceil(duration / 8)))) : 0;
   const times = Array.from({ length: count }, (_, i) => (image ? 0 : (duration * (i + 0.5)) / count));
   return { audio, times, duration, kind: image ? ("image" as const) : video ? ("video" as const) : ("audio" as const) };
 }
@@ -158,8 +192,9 @@ export async function decode(data: Buffer, stt: AppConfig["stt"], limits: MediaL
       return { frames, kind, ...(incomplete && { missing: "some frames" }) };
     }
     try {
-      const wav = await execute(handle.fd, false, ["-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", "pipe:1"], signal, Math.ceil(duration + 1) * 32000);
-      return { frames, kind, speech: await transcribe(stt, wav, signal), ...(incomplete && { missing: "frames" }) };
+      const pcm = await execute(handle.fd, false, ["-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"], signal, Math.ceil(duration + 1) * 32000);
+      const speech = await recognizeAudio(stt, pcm, signal);
+      return { frames, kind, speech, ...(incomplete && { missing: "frames" }) };
     } catch (error) {
       signal.throwIfAborted();
       if (!frames.length) {

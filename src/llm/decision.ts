@@ -13,10 +13,22 @@ const inline = zod.strictObject({ kind: zod.literal(RESULT.REPLY), texts });
 const reply = inline.extend({ intent: zod.enum(INTENT) });
 const ordinary = reply.extend({ reactions: zod.array(reaction).max(MAX_GROUP_SIZE) });
 const none = zod.strictObject({ kind: zod.literal(RESULT.NONE), intent: zod.enum([INTENT.WIND_DOWN, INTENT.CLOSE]) });
-const business = zod.union([reply, none, zod.strictObject({ kind: zod.literal(RESULT.HANDOFF) })]);
+const business = zod.union([zod.strictObject({ kind: zod.literal(RESULT.HANDOFF) }), none, reply]);
 
 function grammar<T extends zod.ZodType>(schema: T) {
-  const json_schema = { name: "decision", strict: true, schema: zod.toJSONSchema(schema, { target: "draft-7" }) };
+  // Generate one complete answer. The parser still accepts legacy multipart replies.
+  const json_schema = {
+    name: "decision",
+    strict: true,
+    schema: zod.toJSONSchema(schema, {
+      target: "draft-7",
+      override: ({ zodSchema, jsonSchema }) => {
+        if (zodSchema === texts) {
+          jsonSchema.maxItems = 1;
+        }
+      },
+    }),
+  };
   return { schema, format: { type: "json_schema", json_schema } };
 }
 
@@ -25,7 +37,10 @@ const formats = { ordinary: grammar(ordinary), business: grammar(business), inli
 export function decisionFor(task: TextTask) {
   const { type, conversation, messages } = task;
   const reactions = type === JOB_TYPE.ORDINARY && task.reactionsEnabled !== false;
-  const instruction = createPersona(conversation.mode, task.previousState ?? conversation.state, reactions, messages.length > 1);
+  let instruction = createPersona(conversation.mode, task.previousState ?? conversation.state, reactions, messages.length > 1);
+  if (type !== JOB_TYPE.BUSINESS && messages.some((m) => /\bjson\b/i.test(m.text))) {
+    instruction += " If asked to produce JSON, write only the requested object in texts[0], using « and » instead of inner double quotes. The application converts those delimiters to JSON quotes.";
+  }
   if (type === JOB_TYPE.BUSINESS) {
     return { ...formats.business, instruction };
   }
@@ -64,11 +79,24 @@ export function parseDecision(task: TextTask, raw: string, plan = decisionFor(ta
     return invalid();
   }
   const decision = parsed.data;
+  // Quotation and forwarding markup are not consent to change chat settings.
+  if (decision.kind === RESULT.HANDOFF && task.messages.every((m) => /^\s*(?:↪|>|(?:Переслано|Forwarded(?: message)?)\s*:|.*(?:«[^»]+»|“[^”]+”|"[^"]+"))/iu.test(m.text ?? ""))) {
+    return { kind: RESULT.NONE, intent: INTENT.WIND_DOWN };
+  }
   if (decision.kind !== RESULT.REPLY) {
     return decision;
   }
 
   const texts = decision.texts.map((text) => text.trim());
+  if (task.type !== JOB_TYPE.BUSINESS && task.messages.some((m) => /\bjson\b/i.test(m.text)) && texts.length === 1 && texts[0]?.startsWith("{") && texts[0].includes("«") && !texts[0].includes('"')) {
+    const restored = texts[0].replace(/[«»]/gu, '"');
+    try {
+      JSON.parse(restored);
+      texts[0] = restored;
+    } catch {
+      return invalid();
+    }
+  }
   if (new Set(texts).size !== texts.length || texts.some((text) => !text || protocol.test(text)) || copiesInstruction(texts.join(" "), plan.instruction)) {
     return invalid();
   }

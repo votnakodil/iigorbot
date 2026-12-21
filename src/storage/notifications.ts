@@ -22,7 +22,7 @@ const ENQUEUE = `
 `;
 const CLAIM = `
   UPDATE notifications SET state='sending', batch=?, started_at=?, attempts=attempts+1
-  WHERE ${PENDING} AND reason=? AND not_before<=? AND (job_id=? OR ${ADMIN})
+  WHERE ${PENDING} AND reason=? AND not_before<=? AND (job_id=? OR (${ADMIN} AND reason<>'handoff'))
 `;
 const INLINE_TARGET = `
   SELECT json_extract(j.payload,'$.inline_message_id') AS target
@@ -40,7 +40,7 @@ const INTERRUPTED = "UPDATE notifications SET state='uncertain',finished_at=? WH
 const OWNER_CONNECTION = "SELECT 1 FROM business_connections WHERE bot_id=? AND connection_id=? AND owner_id=?";
 const PARTIAL = "SELECT 1 FROM outbox WHERE job_id=? AND state='sent' AND json_extract(destination,'$.reactionTo') IS NULL";
 const reasonSchema = zod.union([zod.enum(NOTICE), zod.enum(["balance", "budget", "auth", "offline", "fallback", "online", "local", "media"])]);
-export type Notification = { batch: string; reason: zod.infer<typeof reasonSchema>; count: number; target: string };
+export type Notification = { batch: string; reason: zod.infer<typeof reasonSchema>; count: number; target: string; peer?: string };
 export type NoticeResult = "sent" | "uncertain" | "dead";
 
 export function notificationStore(database: Database, botId: string, ownerId: string) {
@@ -64,6 +64,25 @@ export function notificationStore(database: Database, botId: string, ownerId: st
       reason = NOTICE.REQUEST;
     }
     run(database, ENQUEUE, job.id, botId, ownerId, reason, now, now);
+  }
+
+  function handoff(job: Job, chat: Conversation, now: number) {
+    if (chat.bot_id === botId && chat.mode === CONVERSATION_MODE.BUSINESS && get(database, OWNER_CONNECTION, botId, chat.connection_id, ownerId)) {
+      // A fallback alert may already own the original job key.
+      run(
+        database,
+        `INSERT INTO notifications(job_id,bot_id,owner_id,reason,not_before,created_at)
+      VALUES(?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET reason=excluded.reason,
+      not_before=excluded.not_before, created_at=excluded.created_at, state='pending',
+      attempts=0,batch=NULL,started_at=NULL,finished_at=NULL WHERE reason<>excluded.reason`,
+        job.id,
+        botId,
+        ownerId,
+        NOTICE.HANDOFF,
+        now,
+        now,
+      );
+    }
   }
 
   function take(now: number, busy: string[]) {
@@ -94,7 +113,9 @@ export function notificationStore(database: Database, botId: string, ownerId: st
       }
       const batch = randomUUID();
       const count = Number(run(database, CLAIM, batch, now, botId, ownerId, reason, now, id).changes);
-      return { notice: { batch, reason, count, target }, chatId: chatId ?? batch };
+      const peer =
+        reason === NOTICE.HANDOFF ? { peer: String(get(database, "SELECT scope_id FROM conversations c JOIN jobs j ON j.conversation_id=c.id WHERE j.id=? AND c.bot_id=?", id, botId)?.scope_id) } : {};
+      return { notice: { batch, reason, count, target, ...peer }, chatId: chatId ?? batch };
     });
   }
 
@@ -106,5 +127,5 @@ export function notificationStore(database: Database, botId: string, ownerId: st
     return atomic(database, () => run(database, INTERRUPTED, now, botId, ownerId).changes);
   }
 
-  return { enqueue, take, settle, recover };
+  return { enqueue, handoff, take, settle, recover };
 }

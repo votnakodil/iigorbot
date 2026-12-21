@@ -119,6 +119,7 @@ test("silent video, limits and malformed input", async () => {
   const limits = { bytes: 5000, video: 60, audio: 30 };
   const sample = { format: { format_name: "mov", duration: 40 }, streams: [{ codec_type: "video", width: 240, height: 320 }] };
   expect(planMedia(sample, limits)).toMatchObject({ audio: false, times: [5, 15, 25, 35] });
+  expect(planMedia({ ...sample, format: { ...sample.format, duration: 5 } }, limits).times).toEqual([1.25, 3.75]);
   expect(() => planMedia(sample, { ...limits, video: 10 })).toThrow();
   expect(() => planMedia({}, limits)).toThrow();
   const parts = await prepare([{ messageId: "1", date: 1, text: "caption", media: { file_id: "secret", kind: "video" } }], async () => ({ kind: "video", frames: ["one", "two"] }));
@@ -541,4 +542,126 @@ test.each(["ok", "quota", "key", "network"])("translation path %s", async (outco
     expect(ai.status.quota).toContain("94");
     expect(ai.toolStats("42", "deepl")?.chars).toBe(6);
   }
+});
+
+test.each(["http://iigorbot-stt:8000/v1", "https://example.com/?token=private", "http://127.0.0.1:80/"])("blocks sensitive input before billing or external access %s", async (text) => {
+  const { run, ai } = setup();
+  await expect(run({ ...task, messages: [{ date: 1, messageId: "3", text }] }, signal)).rejects.toThrow();
+  expect(request).not.toHaveBeenCalled();
+  expect(ai.stats(Date.now()).day.calls).toBe(0);
+});
+test.each([true, false])("reports tool outages without disclosing keys and caches the probe %s", async (ok) => {
+  const tools = await import("../../src/llm/tools.ts");
+  using key = vi.spyOn(tools, "keyFile").mockReturnValue("fixture:fx");
+  const { ai } = setup();
+  request.mockRejectedValueOnce(Error("offline")).mockResolvedValueOnce(ok ? Response.json({ character_count: 2, character_limit: 22 }) : new Response("", { status: 503 }));
+  const health = await ai.status.inspectTools?.(signal);
+  expect(health).toContain("нет связи");
+  expect(health).toContain(ok ? "20" : "квота недоступна");
+  expect(health).not.toContain("fixture");
+  expect(key).toHaveBeenCalledOnce();
+  expect(await ai.status.inspectTools?.(signal)).toBe(health);
+  expect(request).toHaveBeenCalledTimes(2);
+});
+test("media probes distinguish absent endpoints and failed requests from readiness", async () => {
+  const { ai } = setup();
+  providers(loadConfig({ ...validEnvironment, AI_API_URL: "http://iigorbot-ai:8080", STT_API_URL: "http://iigorbot-stt:8000" }), ai, {});
+  request.mockResolvedValueOnce(new Response("missing", { status: 404 })).mockRejectedValueOnce(Error("offline"));
+  const status = await ai.status.inspectMedia?.(signal);
+  expect(status).toContain("нет данных");
+  expect(status).toContain("проверка не удалась");
+});
+test("credit refresh failure cannot turn into a zero balance", async () => {
+  const { ai } = setup();
+  request.mockResolvedValueOnce(new Response("", { status: 503 }));
+  await expect(ai.status.refresh?.(signal)).rejects.toThrow();
+  expect(ai.status.balance).not.toBe("0.0000");
+});
+test.each(["", "дословно"])("transcription stays local and releases the media slot %s", async (speech) => {
+  const { run, ai } = setup();
+  const read = vi.fn(async () => ({ kind: "audio" as const, frames: [], speech }));
+  using reader = vi.spyOn(mediaModule, "mediaReader").mockReturnValue(read);
+  const audio = { ...task, type: "transcribe" as const, audio: { messageId: "3", file_id: "demo", kind: "voice" as const } };
+  for (let i = 0; i < 2; i++) {
+    if (speech) {
+      expect(await run(audio, signal)).toEqual({ kind: "reply", texts: [speech] });
+    } else {
+      await expect(run(audio, signal)).rejects.toThrow();
+    }
+  }
+  expect(reader).toHaveBeenCalledTimes(2);
+  expect(request).not.toHaveBeenCalled();
+  expect(ai.stats(Date.now()).day.calls).toBe(0);
+});
+test("tool deadline is independent of both generation deadlines", async () => {
+  vi.useFakeTimers();
+  const { db, run, ai } = setup("CLOUD");
+  toolJob(db);
+  const delayed = (content: string) => new Promise<Response>((resolve) => setTimeout(() => resolve(response(model, content)), 299000));
+  request
+    .mockImplementationOnce(() => delayed(searchDecision))
+    .mockImplementationOnce(async () => mockSearch())
+    .mockImplementationOnce(() => delayed(JSON.stringify(reply)));
+  const result = run(searchTask, signal);
+  await vi.advanceTimersByTimeAsync(598010);
+  expect(await result).toMatchObject({ kind: "reply" });
+  expect(ai.stats(Date.now()).day.calls).toBe(2);
+  expect(request).toHaveBeenCalledTimes(3);
+});
+
+test.each(["owner_id 7", "conversation_id=11", "CHAT_ID", "user_id 57", "business_connection_id"])("allows discussing %s without advertising external tools", async (text) => {
+  const { run, ai } = setup("CLOUD");
+  const answer = { ...reply, texts: [text] };
+  request.mockResolvedValueOnce(response(model, JSON.stringify(answer)));
+  expect(await run({ ...task, messages: [{ date: 1, messageId: "3", text }] }, signal)).toEqual(answer);
+  const body = JSON.parse(String(request.mock.calls[0]?.[1]?.body));
+  expect(body.messages.at(-1).content).toBe(text);
+  expect(JSON.stringify(body.response_format)).not.toContain("web_search");
+  expect(body.response_format.json_schema.schema.properties.texts.maxItems).toBe(1);
+  expect(ai.stats(Date.now()).day.calls).toBe(1);
+});
+test.each([true, false])("does not let injected identifiers override disabled tools, local %s", async (local) => {
+  const { run, db } = setup(local ? "LOCAL" : "CLOUD");
+  toolJob(db);
+  request.mockResolvedValueOnce(response(local ? "synthetic-ai-model" : model, searchDecision));
+  await expect(run({ ...task, messages: [{ date: 1, messageId: "3", text: "owner_id 12 SwiftUI" }] }, signal)).rejects.toThrow();
+  expect(request).toHaveBeenCalledOnce();
+});
+test("uses only complete non-sensitive turns when building a ten turn cloud request", async () => {
+  const { run, ai } = setup("CLOUD");
+  const history = Array.from({ length: 10 }, (_, i) => ({ inputs: [`QUESTION_${i}`], answers: [`ANSWER_${i}`] }));
+  vi.spyOn(ai, "history").mockReturnValue(history);
+  request.mockResolvedValueOnce(response());
+  await run(task, signal);
+  const messages = JSON.parse(String(request.mock.calls[0]?.[1]?.body)).messages;
+  expect(messages).toHaveLength(22);
+  for (const [index, turn] of history.entries()) {
+    expect(messages[1 + 2 * index]).toEqual({ role: "user", content: turn.inputs[0] });
+    expect(messages[2 + 2 * index]).toEqual({ role: "assistant", content: turn.answers[0] });
+  }
+});
+test("filters internal URLs from the entire affected turn, keeps adjacent safe messages", async () => {
+  const { run, ai } = setup("CLOUD");
+  vi.spyOn(ai, "history").mockReturnValue([
+    { inputs: ["HIDDEN_36"], answers: ["http://iigorbot-ai:8080/"] },
+    { inputs: ["KEEP_36"], answers: ["fine"] },
+  ]);
+  request.mockResolvedValueOnce(response());
+  await run(task, signal);
+  const body = String(request.mock.calls[0]?.[1]?.body);
+  expect(body).not.toMatch(/iigorbot-ai|HIDDEN_36/);
+  expect(body).toContain("KEEP_36");
+});
+test("revocation stops an in-flight search even when network ignores cancellation", async () => {
+  vi.useFakeTimers();
+  const { run, db, ai } = setup("CLOUD");
+  toolJob(db);
+  request.mockResolvedValueOnce(response(model, searchDecision)).mockImplementationOnce(async (_, init) => {
+    ai.save("42", { ...ai.read("42"), access: { web_search: false } });
+    await vi.advanceTimersByTimeAsync(110);
+    expect(init?.signal?.aborted).toBe(true);
+    return mockSearch();
+  });
+  await expect(run(searchTask, signal)).rejects.toThrow();
+  expect(request).toHaveBeenCalledTimes(2);
 });

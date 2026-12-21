@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { afterEach, expect, test, vi } from "vitest";
 import { loadConfig } from "../../src/config/index.ts";
-import { mediaReader, planMedia } from "../../src/llm/media.ts";
+import { mediaReader, planMedia, recognizeAudio } from "../../src/llm/media.ts";
 import { validEnvironment } from "../config-fixture.ts";
 
 const spawn = vi.hoisted(() => vi.fn());
@@ -31,7 +31,7 @@ function fixture(format: string, failure = "", speech = "Казань", language
         return;
       }
       const probe = executable.endsWith("probe");
-      const data = probe ? JSON.stringify(sample(format, 30)) : args.includes("wav") ? "wave" : "jpeg";
+      const data = probe ? JSON.stringify(sample(format, 30)) : args.includes("s16le") ? "wave" : "jpeg";
       child.stdout.emit("data", Buffer.from(data));
       child.emit("close", (failure === "probe" && probe) || (failure === "frames" && data === "jpeg") ? 1 : 0);
     });
@@ -104,4 +104,50 @@ test.each(["ru", "en", "auto"] as const)("passes explicit STT language %s only o
   }
   expect(body.get("model")).toBe("iigorbot/gigaam-v3-whisper-small");
   expect(body.get("language")).toBe(language === "auto" ? null : language);
+});
+
+test("segments long speech once in order and skips silent windows", async () => {
+  const sizes: number[] = [];
+  vi.stubGlobal("fetch", async (_url: URL, init: RequestInit) => {
+    const file = (init.body as FormData).get("file") as Blob;
+    const wav = Buffer.from(await file.arrayBuffer());
+    expect(wav.toString("ascii", 0, 4)).toBe("RIFF");
+    expect(wav.readUInt32LE(40)).toBe(wav.length - 44);
+    sizes.push(wav.length - 44);
+    return Response.json({ text: ["start", "", "end"][sizes.length - 1] });
+  });
+  expect(await recognizeAudio(config.stt, Buffer.alloc(55 * 32000), new AbortController().signal)).toBe("start end");
+  expect(sizes).toEqual([800000, 800000, 160000]);
+});
+test("does not issue another transcription on cancellation", async () => {
+  const controller = new AbortController();
+  vi.stubGlobal("fetch", request);
+  request.mockImplementationOnce(async () => {
+    controller.abort();
+    return Response.json({ text: "first" });
+  });
+  await expect(recognizeAudio(config.stt, Buffer.alloc(65 * 32000), controller.signal)).rejects.toThrow();
+  expect(request).toHaveBeenCalledOnce();
+});
+
+test.each([0, 3])("rejects invalid PCM length %i before STT", async (length) => {
+  vi.stubGlobal("fetch", request);
+  await expect(recognizeAudio(config.stt, Buffer.alloc(length), new AbortController().signal)).rejects.toThrow();
+  expect(request).not.toHaveBeenCalled();
+});
+test("never sends audio to an unapproved STT host", async () => {
+  vi.stubGlobal("fetch", request);
+  await expect(recognizeAudio({ ...config.stt, apiUrl: "https://example.org" }, Buffer.alloc(32000), new AbortController().signal)).rejects.toThrow();
+  expect(request).not.toHaveBeenCalled();
+});
+test("rejects partial transcription when a later segment fails", async () => {
+  vi.stubGlobal("fetch", request);
+  request.mockResolvedValueOnce(Response.json({ text: "first" })).mockResolvedValueOnce(new Response(null, { status: 503 }));
+  await expect(recognizeAudio(config.stt, Buffer.alloc(75 * 32000), new AbortController().signal)).rejects.toThrow();
+  expect(request).toHaveBeenCalledTimes(2);
+});
+test("samples short scenes on both sides of the midpoint and caps long clips", () => {
+  expect(planMedia(sample("mov,mp4,m4a,3gp,3g2,mj2", 1), limits).times).toEqual([0.5]);
+  expect(planMedia(sample("mov,mp4,m4a,3gp,3g2,mj2", 2), limits).times).toEqual([0.5, 1.5]);
+  expect(planMedia(sample("mov,mp4,m4a,3gp,3g2,mj2", 120), limits).times).toEqual([15, 45, 75, 105]);
 });

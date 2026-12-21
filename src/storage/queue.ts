@@ -420,6 +420,8 @@ export function queueStore(database: Database, stores: Stores, options: QueueOpt
       ready(job.id, outcome, now);
       if (outcome === RESULT.HANDOFF && task.type === JOB_TYPE.BUSINESS) {
         conversations.pauseBusiness(chat.id, now);
+        settings.saveSettings({ ...settings.settingsOrDefault(chat, ownerId, policy), allow_auto: false });
+        notifications.handoff(job, chat, now);
       }
       if (!result.intent || (task.type !== JOB_TYPE.BUSINESS && task.type !== JOB_TYPE.ORDINARY)) {
         return;

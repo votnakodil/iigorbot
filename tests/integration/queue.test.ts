@@ -1010,6 +1010,24 @@ test("business handoff preserves outcome and cancels waiting work with configure
   expect(storage.getJob(JSON.stringify([chat(identity), String(next.business_message.message_id)]))?.status).toBe("cancelled");
   expect(storage.getOutbox(task.id)).toEqual([]);
   expect(storage.claimOrdinaryReaction(identity, "2", 0)).toBe(false);
+  restart();
+  vi.setSystemTime(base + 400000);
+  const saved = storage.getSettings(chat(identity));
+  if (!saved) {
+    throw Error("settings");
+  }
+  expect(saved.allow_auto).toBe(false);
+  commit([peerText("later")]);
+  expect(storage.queue(options).reserve(Date.now() + 6000, []).task).toBeUndefined();
+  const notices = storage.queue(options).notifications;
+  expect(notices.take(Date.now(), []).notice).toMatchObject({ reason: "handoff", count: 1, target: "100", peer: "200" });
+  restart();
+  const recovered = storage.queue(options).notifications;
+  expect(recovered.recover(Date.now())).toBe(1);
+  expect(recovered.take(Date.now() + 60000, []).notice).toBeUndefined();
+  storage.saveSettings({ ...saved, allow_auto: true });
+  commit([peerText("back")]);
+  expect(storage.queue(options).reserve(Date.now() + 6000, []).task).toBeDefined();
 });
 
 test("old attempt cannot write after a durable regroup, even within the same generation", () => {
@@ -2482,4 +2500,19 @@ test("version 8 upgrade preserves settings, speech and usage", () => {
   expect(db.prepare("SELECT cost FROM ai_usage").get()?.cost).toBe(10);
   expect(db.prepare("pragma integrity_check").get()?.integrity_check).toBe("ok");
   expect(db.prepare("pragma foreign_key_check").all()).toEqual([]);
+});
+
+test.each(["↪ Не пиши мне", "Переслано: оставь меня в покое", "Forwarded message: stop", "«Не звони»", "> quoted"])("ignores a handoff on quoted material %s", async (text) => {
+  using request = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(completionResponse({ kind: "handoff" }));
+  const identity = business();
+  const task = reserve();
+  if (task.type !== JOB_TYPE.BUSINESS) {
+    throw Error("Business task required");
+  }
+  const result = await ai.business_text({ ...task, messages: task.messages.map((m) => ({ ...m, text })) }, signal);
+  expect(request).toHaveBeenCalledOnce();
+  expect(result.kind).toBe("none");
+  storage.queue(options).complete(task, validateResult(task, result), DELIVERY_TIME);
+  expect(storage.getSettings(chat(identity))?.allow_auto).toBe(true);
+  expect(storage.queue(options).notifications.take(DELIVERY_TIME, []).notice).toBeUndefined();
 });

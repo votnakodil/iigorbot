@@ -45,7 +45,7 @@ const CANCEL_PENDING_OUTPUT = `
 
 const CANCEL_NOTICES = `
   UPDATE notifications SET state='cancelled',finished_at=?
-  WHERE state='pending' AND job_id IN (SELECT id FROM jobs WHERE conversation_id=? AND generation<?)
+  WHERE state='pending' AND reason<>'handoff' AND job_id IN (SELECT id FROM jobs WHERE conversation_id=? AND generation<?)
 `;
 
 const CANCEL_OLD_JOBS = `

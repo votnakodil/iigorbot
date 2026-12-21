@@ -240,3 +240,11 @@ test.each(["👍", "❤", "🔥", "👏", "😁", "😢", "🎉", "🤔"])("uses
   const out = parseDecision(ordinary, JSON.stringify({ ...combined, reactions: [{ index: 1, emoji }] }));
   expect(validateResult(ordinary, out).actions.at(-1)).toEqual({ destination: { ...conversation, reactionTo: "71" }, content: emoji });
 });
+
+test("only restores well-formed JSON in a requested text reply", () => {
+  const input = { ...inline, messages: [{ messageId: "1", date: 0, text: "Return JSON" }] };
+  const raw = (text: string) => JSON.stringify({ kind: "reply", texts: [text] });
+  expect(parseDecision(input, raw("{«ok»:true}"))).toEqual({ kind: "reply", texts: ['{"ok":true}'] });
+  expect(parseDecision(inline, raw("{«ok»:true}"))).toEqual({ kind: "reply", texts: ["{«ok»:true}"] });
+  expect(() => parseDecision(input, raw("{«ok»"))).toThrow();
+});

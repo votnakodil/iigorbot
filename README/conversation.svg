@@ -94,7 +94,7 @@
 
   <rect x="190" y="101" width="162" height="56" rx="11" class="neutral"/>
   <text x="271" y="124" class="title">07 · Delivery</text>
-  <text x="271" y="142" class="subtitle">Outbox · If needed</text>
+  <text x="271" y="142" class="subtitle">Outbox · Handoff</text>
 
   <!-- 08 · Complete -->
 

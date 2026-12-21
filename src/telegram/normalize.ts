@@ -28,6 +28,7 @@ const message = zod.object({
   from: user,
   text: zod.string().optional(),
   date: positive.max(MAX_DATE_SECONDS).optional(),
+  forward_origin: zod.unknown().optional(),
   sender_business_bot: user.optional(),
   caption: zod.string().optional(),
   media_group_id: zod.string().min(1).max(128).optional(),
@@ -294,13 +295,14 @@ export function normalizeBatch(raw: unknown, botId: string, ownerId: string, now
       }
 
       const command = !media && text && parseCommand(text, username, entities);
+      const content = file ? (telegramMessage.caption ?? "") : media || command ? undefined : text;
       const business: Extract<StoredEvent, { kind: typeof EVENT.BUSINESS }> = {
         kind: EVENT.BUSINESS,
         identity,
         ownerId,
         senderId: normalized.senderId,
         messageId: normalized.messageId,
-        content: file ? (telegramMessage.caption ?? "") : media || command ? undefined : text,
+        content: telegramMessage.forward_origin && content !== undefined ? `↪ ${content}` : content,
         ...(file ? { media: file } : {}),
         date: telegramMessage.date * SECOND_MS,
         direction,
